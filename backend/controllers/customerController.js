@@ -5,55 +5,53 @@
 const {
   listCustomers,
   getCustomerById,
+  getCustomersForCRM,
+  getFollowUpCustomers,
+  getCustomerDetailsForCRM,
 } = require("../services/customerService");
-
-const {
-  getCallsByCustomerId,
-} = require("../services/callService");
 
 const Customer =
   require("../models/Customer");
 
 
 // ============================================================
-// GET CUSTOMERS
+// GET CUSTOMERS (CRM list)
 // ============================================================
 
 async function getCustomers(req, res) {
   try {
-    const requestedLimit =
-      Number(req.query.limit);
+    const requestedLimit = Number(req.query.limit);
+    const requestedPage = Number(req.query.page);
 
     const limit =
-      Number.isFinite(requestedLimit) &&
-      requestedLimit > 0
+      Number.isFinite(requestedLimit) && requestedLimit > 0
         ? Math.min(requestedLimit, 200)
         : 50;
+    const page =
+      Number.isFinite(requestedPage) && requestedPage > 0
+        ? requestedPage
+        : 1;
 
-    const customers =
-      await listCustomers(limit);
+    const result = await getCustomersForCRM({ limit, page });
 
     return res.json({
       success: true,
-      customers,
+      customers: result.customers,
+      pagination: result.pagination,
     });
   } catch (error) {
-    console.error(
-      "Failed to list customers:",
-      error,
-    );
+    console.error("Failed to list customers:", error);
 
     return res.status(500).json({
       success: false,
-      message:
-        "Failed to load customers.",
+      message: "Failed to load customers.",
     });
   }
 }
 
 
 // ============================================================
-// GET CUSTOMER DETAILS
+// GET CUSTOMER DETAILS (CRM)
 // ============================================================
 
 async function getCustomerDetails(
@@ -61,170 +59,87 @@ async function getCustomerDetails(
   res,
 ) {
   try {
-    const {
-      customerId,
-    } = req.params;
+    const { customerId } = req.params;
 
     if (!customerId) {
       return res.status(400).json({
         success: false,
-        message:
-          "Customer ID is required",
+        message: "Customer ID is required",
       });
     }
 
-    /*
-     * The frontend can send either:
-     *
-     * Mongo ObjectId
-     * or
-     * CUS_xxxxx
-     */
-    const isMongoId =
-      /^[0-9a-fA-F]{24}$/.test(
-        customerId,
-      );
+    const isMongoId = /^[0-9a-fA-F]{24}$/.test(customerId);
 
     let customer = null;
 
     if (isMongoId) {
-      customer =
-        await Customer.findById(
-          customerId,
-        );
+      customer = await Customer.findById(customerId);
     } else {
-      customer =
-        await getCustomerById(
-          customerId,
-        );
+      customer = await getCustomerById(customerId);
     }
 
     if (!customer) {
       return res.status(404).json({
         success: false,
-        message:
-          "Customer not found",
+        message: "Customer not found",
       });
     }
 
-    /*
-     * Get all calls belonging to this
-     * customer.
-     *
-     * getCallsByCustomerId already handles
-     * the customerId -> phone fallback.
-     */
-    const calls =
-      await getCallsByCustomerId(
-        customer.customerId,
-      );
-
-    /*
-     * Sort again here so the controller
-     * does not depend on the service
-     * implementation order.
-     */
-    const sortedCalls =
-      [...calls].sort(
-        (a, b) => {
-          const dateA =
-            new Date(
-              a.startedAt ||
-                a.createdAt ||
-                a.endedAt ||
-                0,
-            ).getTime();
-
-          const dateB =
-            new Date(
-              b.startedAt ||
-                b.createdAt ||
-                b.endedAt ||
-                0,
-            ).getTime();
-
-          return dateB - dateA;
-        },
-      );
-
-    const totalCalls =
-      sortedCalls.length;
-
-    const inboundCalls =
-      sortedCalls.filter(
-        (call) =>
-          call.direction ===
-          "inbound",
-      ).length;
-
-    const outboundCalls =
-      sortedCalls.filter(
-        (call) =>
-          call.direction ===
-          "outbound",
-      ).length;
-
-    const completedCalls =
-      sortedCalls.filter(
-        (call) =>
-          call.status ===
-          "completed",
-      ).length;
-
-    const failedCalls =
-      sortedCalls.filter(
-        (call) =>
-          call.status ===
-          "failed",
-      ).length;
-
-    const lastCall =
-      sortedCalls[0] ||
-      null;
-
-    const hasFollowUp =
-      sortedCalls.some(
-        (call) =>
-          call.followUpRequired ===
-          true,
-      );
+    // Use the CRM service function for detailed customer info
+    const details = await getCustomerDetailsForCRM(customer.customerId);
 
     return res.json({
       success: true,
-
-      customer,
-
-      calls:
-        sortedCalls,
-
-      stats: {
-        totalCalls,
-        inboundCalls,
-        outboundCalls,
-        completedCalls,
-        failedCalls,
-      },
-
-      lastCall,
-
-      hasFollowUp,
+      ...details,
     });
   } catch (error) {
-    console.error(
-      "Failed to get customer details:",
-      error,
-    );
+    console.error("Failed to get customer details:", error);
 
     return res.status(500).json({
       success: false,
-      message:
-        "Failed to load customer details.",
+      message: "Failed to load customer details.",
     });
   }
 }
 
 
+// ============================================================
+// GET FOLLOW-UPS (CRM)
+// ============================================================
+
+async function getFollowUps(req, res) {
+  try {
+    const requestedLimit = Number(req.query.limit);
+    const requestedPage = Number(req.query.page);
+
+    const limit =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(requestedLimit, 200)
+        : 50;
+    const page =
+      Number.isFinite(requestedPage) && requestedPage > 0
+        ? requestedPage
+        : 1;
+
+    const result = await getFollowUpCustomers({ limit, page });
+
+    return res.json({
+      success: true,
+      followUps: result.followUps,
+      pagination: result.pagination,
+    });
+  } catch (error) {
+    console.error("Failed to list follow-ups:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to load follow-ups.",
+    });
+  }
+}
+
 module.exports = {
   getCustomers,
   getCustomerDetails,
+  getFollowUps,
 };

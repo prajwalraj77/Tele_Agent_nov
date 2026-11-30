@@ -1158,6 +1158,11 @@ async function processBulkCall(
         result.skipped
       ) {
         // Do not count skipped as answered.
+        // Log the skip explicitly.
+        console.log("");
+        console.log(
+          `[Bulk ${bulkId}] Number skipped: ${result.error || "Customer is marked Do Not Call."}`,
+        );
       } else if (
         callResult?.status ===
           "no_answer" ||
@@ -1204,10 +1209,14 @@ async function processBulkCall(
       // 20-SECOND GAP
       // ======================================================
       //
-      // This happens ONLY after the current call has been
-      // finalized AND MongoDB persistence has been verified.
+      // For completed calls: this happens ONLY after the current
+      // call has been finalized AND MongoDB persistence has been
+      // verified (post-persistence delay).
       //
-      // No call can start during this period.
+      // For skipped numbers (Do Not Call): no Exotel call is made
+      // and no Call persistence occurs. The delay is a campaign-
+      // level pacing delay to maintain consistent inter-number
+      // timing, NOT a post-persistence delay.
       // ======================================================
 
       if (
@@ -1218,14 +1227,21 @@ async function processBulkCall(
         const gapMs =
           gapBetweenCallsMs;
 
-        console.log("");
-        console.log(
-          `[Bulk ${bulkId}] Current call fully persisted.`,
-        );
+        if (result.skipped) {
+          console.log("");
+          console.log(
+            `[Bulk ${bulkId}] Waiting exactly ${gapMs}ms before next call (skipped number)...`,
+          );
+        } else {
+          console.log("");
+          console.log(
+            `[Bulk ${bulkId}] Current call fully persisted.`,
+          );
 
-        console.log(
-          `[Bulk ${bulkId}] Waiting exactly ${gapMs}ms before next call...`,
-        );
+          console.log(
+            `[Bulk ${bulkId}] Waiting exactly ${gapMs}ms before next call...`,
+          );
+        }
 
         await sleep(
           gapMs,
