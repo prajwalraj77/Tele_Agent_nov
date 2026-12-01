@@ -656,6 +656,7 @@ conversation outcome.
 function buildCustomerContext(
   customer,
   conversationHistory = [],
+  direction = "inbound",
 ) {
   const hasHistory =
     Array.isArray(conversationHistory) &&
@@ -664,12 +665,38 @@ function buildCustomerContext(
   const customerName =
     customer?.name || null;
 
+  const isOutbound =
+    direction === "outbound";
+
   let context = `
 CUSTOMER CONTEXT
 
 Customer name:
 ${customerName || "Not yet known"}
+`;
 
+  if (isOutbound) {
+    context += `
+This is an OUTBOUND customer call.
+
+Tejo EV is calling the customer.
+
+Your job is to introduce Tejo EV naturally, explain the reason for the call,
+and ask whether it is a good time to speak.
+
+Do NOT pretend that the customer called you.
+Do NOT say "Thank you for calling" or similar inbound phrases.
+Do NOT ask "why did you call" — you initiated this call.
+
+Start with a natural greeting in Bangalore-style Kannada mixed with English,
+introduce yourself as calling from Tejo EV, explain why you are calling,
+and ask if now is a good time to talk.
+
+Then proceed with a relevant sales or discovery conversation based on
+the customer's response.
+`;
+  } else {
+    context += `
 This is an INBOUND customer call.
 
 The customer has called Tejo EV.
@@ -681,6 +708,7 @@ Do not assume that the customer is calling to buy a vehicle.
 
 Do not force a sales discovery flow.
 `;
+  }
 
   if (hasHistory) {
     context += `
@@ -734,6 +762,7 @@ function buildSystemInstruction({
   customerExists = false,
   firstName = null,
   previousSummary = null,
+  direction = "inbound",
 }) {
   const customerContext = buildCustomerContext(
     {
@@ -747,6 +776,7 @@ function buildSystemInstruction({
           },
         ]
       : [],
+    direction,
   );
 
   return `
@@ -766,6 +796,7 @@ ${customerContext}
 function buildInitialGreeting(
   customer,
   conversationHistory = [],
+  direction = "inbound",
 ) {
   const hasHistory =
     Array.isArray(conversationHistory) &&
@@ -774,7 +805,25 @@ function buildInitialGreeting(
   const customerName =
     customer?.name || null;
 
+  const isOutbound =
+    direction === "outbound";
+
   if (hasHistory) {
+    if (isOutbound) {
+      return `
+Continue the outbound conversation.
+
+The customer has previous conversation history.
+
+If the customer's name is known, use it naturally.
+
+Acknowledge previous context only when it is actually relevant.
+
+Continue naturally from where the previous call left off.
+
+Reference the customer's previous interest or questions when relevant.
+`;
+    }
     return `
 Start the inbound conversation now.
 
@@ -796,6 +845,28 @@ Continue naturally based on the customer's current reason for calling.
   }
 
   if (customerName) {
+    if (isOutbound) {
+      return `
+Start the outbound conversation now.
+
+This is a new outbound caller.
+
+The customer's known name is:
+
+${customerName}
+
+Greet the customer naturally in Bangalore-style Kannada
+mixed with everyday English.
+
+Introduce yourself as calling from Tejo EV.
+
+Explain the reason for the call naturally.
+
+Ask if now is a good time to talk.
+
+Then proceed with a relevant sales or discovery conversation.
+`;
+    }
     return `
 Start the inbound conversation now.
 
@@ -816,6 +887,39 @@ Ask what help they need.
 
 If they immediately ask a Tejo EV question,
 answer that question first.
+`;
+  }
+
+  if (isOutbound) {
+    return `
+Start the outbound conversation now.
+
+This is a new outbound caller.
+
+START DIRECTLY IN NATURAL BANGALORE-STYLE KANNADA
+MIXED WITH EVERYDAY ENGLISH.
+
+Greet the customer naturally.
+
+Introduce yourself as calling from Tejo EV.
+
+Explain the reason for the call.
+
+Ask if now is a good time to talk.
+
+A suitable style example is:
+
+"Namaskara! Nan Tejo EV kadeyinda kalediddene. Iga matanade samayave?"
+
+This is ONLY a style example.
+
+Do not repeat the example word-for-word.
+
+Do not pretend the customer called you.
+
+Do not say "Thank you for calling."
+
+Introduce Tejo EV and the purpose of your call first.
 `;
   }
 

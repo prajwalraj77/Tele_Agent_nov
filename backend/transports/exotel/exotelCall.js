@@ -38,6 +38,7 @@ const VALID_OUTCOMES = [
   "demo_visit_confirmed",
   "not_interested",
   "no_response",
+  "call_completed",
 ];
 
 function createExotelCallManager({
@@ -154,6 +155,8 @@ function createExotelCallManager({
 
           customerExists: Boolean(customerContext.customerExists),
 
+          direction: call.direction,
+
           phoneNumber:
             customerContext.phoneNumber ||
             call.phoneNumber ||
@@ -229,6 +232,8 @@ function createExotelCallManager({
           firstName: state.callContext.firstName || null,
 
           previousSummary: state.callContext.previousSummary || null,
+
+          direction: state.callContext.direction,
 
           onAudio: (audioData) => {
             if (state.callFinalized || !state.geminiAudioEnabled) {
@@ -317,6 +322,22 @@ function createExotelCallManager({
               : "normal";
 
             if (validReason === "normal") {
+              return;
+            }
+
+            if (validReason === "call_completed") {
+              state.callOutcome = "normal";
+              state.callClosureRequested = true;
+
+              console.log("");
+              console.log("=================================");
+              console.log("INTENTIONAL CALL CLOSURE REQUESTED");
+              console.log("=================================");
+              console.log("Outcome:", "call_completed (normal)");
+
+              onCustomerActivity?.();
+              onCallClosureRequested?.("normal");
+
               return;
             }
 

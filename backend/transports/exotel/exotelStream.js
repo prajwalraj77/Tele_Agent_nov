@@ -38,6 +38,7 @@ const VALID_CLOSURE_OUTCOMES = [
   "callback_requested",
   "demo_visit_confirmed",
   "not_interested",
+  "call_completed",
 ];
 
 // Handles one Exotel WebSocket connection.

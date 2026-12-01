@@ -658,6 +658,22 @@ If the customer explicitly asks for a callback,
 followUpRequired MUST be true.
 
 ============================================================
+NEXT ACTION
+============================================================
+
+Set nextAction ONLY when followUpRequired = true.
+
+If followUpRequired = false:
+- nextAction MUST be null
+- Do NOT suggest follow-up actions
+- Do NOT suggest future callbacks
+- Product exploration without callback request = no next action
+
+If followUpRequired = true:
+- nextAction should describe the specific follow-up needed
+- Examples: "Callback requested for tomorrow", "Demo visit scheduled", etc.
+
+============================================================
 CALLBACK DATE/TIME
 ============================================================
 
@@ -1065,6 +1081,10 @@ IMPORTANT:
 - Latest call influences the score.
 - Product exploration such as model comparison, pricing,
   range, battery and specifications is evidence of interest.
+- HOWEVER: Product exploration without an explicit callback request
+  or purchase intent does NOT constitute "confirmed positive interest"
+  for follow-up purposes. A customer asking about range/price and then
+  ending the call because they are busy is exploration, not commitment.
 - Latest uncertainty should not automatically erase strong previous history.
 - Explicit not_interested must always result in 0.
 - Do not use random scores.

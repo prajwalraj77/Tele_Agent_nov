@@ -37,10 +37,16 @@ const END_CALL_TOOL = {
           "callback_requested",
           "demo_visit_confirmed",
           "not_interested",
+          "call_completed",
         ],
 
         description:
-          "The reason the inbound call should be intentionally closed.",
+          "The reason the inbound call should be intentionally closed.\n" +
+          "callback_requested: customer explicitly wants a callback.\n" +
+          "demo_visit_confirmed: demo/showroom/test ride confirmed.\n" +
+          "not_interested: customer explicitly rejects or declines interest.\n" +
+          "call_completed: customer only wants to end the current conversation,\n" +
+          "but has NOT expressed product disinterest.",
       },
     },
 
@@ -57,6 +63,7 @@ async function createGeminiLiveSession({
   customerName = null,
   firstName = null,
   previousSummary = null,
+  direction = "inbound",
 
   onAudio,
   onTranscript,
@@ -122,6 +129,7 @@ async function createGeminiLiveSession({
         customerName ||
         null,
       previousSummary,
+      direction,
     });
 
   console.log("");

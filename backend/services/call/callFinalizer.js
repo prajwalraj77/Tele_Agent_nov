@@ -313,6 +313,41 @@ async function finalizeCall({
       conversation.length ===
         0
     ) {
+      // First, run required customer finalization/persistence.
+      // Only after it succeeds, mark summaryStatus as completed.
+      try {
+        await updateCustomerAfterFinalization(
+          call,
+          resolvedPhoneNumber,
+          updatedCall,
+          endedAt,
+          null,
+          null,
+          false,
+          null,
+          "uncertain",
+          null,
+        );
+      } catch (error) {
+        // Customer persistence failed - mark finalization as failed and propagate.
+        try {
+          await updateExistingCall(
+            callId,
+            externalCallSid,
+            {
+              summaryStatus: "failed",
+            },
+          );
+        } catch (updateError) {
+          console.error(
+            "Failed to mark summaryStatus as failed after customer error:",
+            updateError,
+          );
+        }
+        throw error;
+      }
+
+      // Customer persistence succeeded - now mark analysis as completed.
       updatedCall =
         await updateExistingCall(
           callId,
@@ -325,19 +360,6 @@ async function finalizeCall({
 
       console.log(
         "Call saved without transcript - analysis marked completed.",
-      );
-
-      await updateCustomerAfterFinalization(
-        call,
-        resolvedPhoneNumber,
-        updatedCall,
-        endedAt,
-        null,
-        null,
-        false,
-        null,
-        "uncertain",
-        null,
       );
 
       return updatedCall;
@@ -441,6 +463,18 @@ async function finalizeCall({
       ) {
         finalOutcome =
           "no_response";
+      }
+
+      // Explicit call completion
+      // from the voice layer means the customer only wants to
+      // end the current conversation and has NOT expressed
+      // disinterest in Tejo EV.
+      if (
+        reason ===
+        "call_completed"
+      ) {
+        finalOutcome =
+          "normal";
       }
 
       // ======================================================
@@ -572,20 +606,9 @@ async function finalizeCall({
             : null;
 
       const nextAction =
-        finalOutcome ===
-        "callback_requested"
-          ? "Callback requested"
-          : finalOutcome ===
-              "demo_visit_confirmed"
-            ? "Demo/showroom visit confirmed"
-            : finalOutcome ===
-                "not_interested"
-              ? "Do not contact"
-              : finalOutcome ===
-                  "no_response"
-                ? "No response"
-                : analysis.nextAction ||
-                  null;
+        followUpRequired
+          ? analysis.nextAction || null
+          : null;
 
       const analysisUpdates =
         {
@@ -627,12 +650,14 @@ async function finalizeCall({
               ? "no_answer"
               : "completed",
 
-          summaryStatus:
-            "completed",
+          // NOTE: summaryStatus is intentionally NOT set here.
+          // It is set only after customer persistence succeeds,
+          // ensuring the bulk persistence gate does not advance
+          // until full finalization (Call + Customer) is durable.
         };
 
       // ======================================================
-      // SAVE ANALYSIS
+      // SAVE ANALYSIS (without final summaryStatus)
       // ======================================================
 
       updatedCall =
@@ -654,21 +679,60 @@ async function finalizeCall({
       );
 
       // ======================================================
-      // UPDATE CUSTOMER
+      // UPDATE CUSTOMER (must succeed before finalization is complete)
       // ======================================================
 
-      await updateCustomerAfterFinalization(
-        call,
-        resolvedPhoneNumber,
-        updatedCall,
-        endedAt,
-        analysis,
-        analysis.summary,
-        followUpRequired,
-        analysis.callbackReason,
-        analysis.interestStatus,
-        analysis.customerName,
-      );
+      try {
+        await updateCustomerAfterFinalization(
+          call,
+          resolvedPhoneNumber,
+          updatedCall,
+          endedAt,
+          analysis,
+          analysis.summary,
+          followUpRequired,
+          analysis.callbackReason,
+          analysis.interestStatus,
+          analysis.customerName,
+        );
+      } catch (error) {
+        // Customer persistence failed - mark finalization as failed and propagate.
+        try {
+          await updateExistingCall(
+            callId,
+            externalCallSid,
+            {
+              summaryStatus: "failed",
+            },
+          );
+        } catch (updateError) {
+          console.error(
+            "Failed to mark summaryStatus as failed after customer error:",
+            updateError,
+          );
+        }
+        throw error;
+      }
+
+      // ======================================================
+      // FINALIZE: mark summaryStatus completed only after
+      // customer persistence has succeeded.
+      // ======================================================
+
+      updatedCall =
+        await updateExistingCall(
+          callId,
+          externalCallSid,
+          {
+            summaryStatus: "completed",
+          },
+        );
+
+      if (!updatedCall) {
+        throw new Error(
+          "Call finalization complete, but final summaryStatus update failed.",
+        );
+      }
 
       console.log("");
       console.log(
@@ -923,7 +987,7 @@ async function updateCustomerAfterFinalization(
       error,
     );
 
-    return updatedCall;
+    throw error;
   }
 
   if (
@@ -1098,6 +1162,8 @@ async function updateCustomerAfterFinalization(
       "Customer update failed, but Call is already saved:",
       error,
     );
+
+    throw error;
   }
 
   return updatedCall;

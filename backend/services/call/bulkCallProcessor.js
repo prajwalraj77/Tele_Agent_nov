@@ -180,7 +180,32 @@ async function waitForCallCompletion(
       call.status ===
       "completed"
     ) {
-      return call;
+      // Do not return until finalization (analysis + customer
+      // persistence) has completed. summaryStatus is "pending"
+      // while Gemini analysis and customer update are in flight.
+      if (
+        call.summaryStatus ===
+        "pending"
+      ) {
+        await sleep(
+          pollIntervalMs,
+        );
+
+        continue;
+      }
+
+      // Only accept completed finalization.
+      if (
+        call.summaryStatus ===
+        "completed"
+      ) {
+        return call;
+      }
+
+      // summaryStatus === "failed" means required finalization failed.
+      throw new Error(
+        `Call finalization failed (summaryStatus: failed). Cannot proceed to next number.`,
+      );
     }
 
     // --------------------------------------------------------
@@ -191,7 +216,31 @@ async function waitForCallCompletion(
       call.status ===
       "no_answer"
     ) {
-      return call;
+      // Do not return until finalization (analysis + customer
+      // persistence) has completed.
+      if (
+        call.summaryStatus ===
+        "pending"
+      ) {
+        await sleep(
+          pollIntervalMs,
+        );
+
+        continue;
+      }
+
+      // Only accept completed finalization.
+      if (
+        call.summaryStatus ===
+        "completed"
+      ) {
+        return call;
+      }
+
+      // summaryStatus === "failed" means required finalization failed.
+      throw new Error(
+        `Call finalization failed (summaryStatus: failed). Cannot proceed to next number.`,
+      );
     }
 
     // --------------------------------------------------------
@@ -202,7 +251,31 @@ async function waitForCallCompletion(
       call.status ===
       "failed"
     ) {
-      return call;
+      // Do not return until finalization (analysis + customer
+      // persistence) has completed.
+      if (
+        call.summaryStatus ===
+        "pending"
+      ) {
+        await sleep(
+          pollIntervalMs,
+        );
+
+        continue;
+      }
+
+      // Only accept completed finalization.
+      if (
+        call.summaryStatus ===
+        "completed"
+      ) {
+        return call;
+      }
+
+      // summaryStatus === "failed" means required finalization failed.
+      throw new Error(
+        `Call finalization failed (summaryStatus: failed). Cannot proceed to next number.`,
+      );
     }
 
     // --------------------------------------------------------
@@ -233,9 +306,9 @@ async function waitForCallCompletion(
 // - endedAt exists
 // - duration exists
 //
-// summaryStatus can be "completed" OR "failed" because
-// Gemini enrichment is secondary to preserving the actual
-// phone-call record.
+// summaryStatus must be "completed" for the gate to pass.
+// "failed" means required finalization (customer/profile) failed.
+// "pending" means finalization still in progress.
 //
 // ============================================================
 
@@ -270,6 +343,18 @@ async function verifyFinalizedCallPersistence(
   ) {
     throw new Error(
       `Unable to persist completed call data to MongoDB: Call is still in non-final state "${persistedCall.status}".`,
+    );
+  }
+
+  // summaryStatus must be "completed" for successful finalization.
+  // "pending" means finalization incomplete; "failed" means required
+  // persistence failed. Only "completed" passes the gate.
+  if (
+    persistedCall.summaryStatus !==
+    "completed"
+  ) {
+    throw new Error(
+      `Unable to persist completed call data to MongoDB: Call finalization did not complete successfully (summaryStatus: ${persistedCall.summaryStatus}).`,
     );
   }
 

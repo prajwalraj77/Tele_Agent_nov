@@ -20,6 +20,7 @@ async function createVoiceAgent({
   customerName = null,
   firstName = null,
   previousSummary = null,
+  direction = "inbound",
 
   onAudio,
   onTranscript,
@@ -43,6 +44,7 @@ async function createVoiceAgent({
       customerName,
       firstName,
       previousSummary,
+      direction,
 
       onAudio: (audioData) => {
         if (closed) {
@@ -138,6 +140,7 @@ async function createVoiceAgent({
             },
           ]
         : [],
+      direction,
     );
 
     // Trigger the initial inbound greeting.
