@@ -373,6 +373,8 @@ async function updateCustomerName(
 
 // ============================================================
 // Updates the final customer state after a completed call.
+// Uses conditional update on latestCallAt to prevent older calls
+// from overwriting newer customer memory.
 // ============================================================
 async function updateCustomerAfterCall(
   customerId,
@@ -391,13 +393,16 @@ async function updateCustomerAfterCall(
     analysis?.callOutcome ===
       "not_interested";
 
+  const incomingCallEndedAt =
+    callData?.endedAt ||
+    new Date();
+
   const updates = {
     latestCallId:
       callData?.callId || null,
 
     latestCallAt:
-      callData?.endedAt ||
-      new Date(),
+      incomingCallEndedAt,
 
     conversationSummary,
 
@@ -465,8 +470,19 @@ async function updateCustomerAfterCall(
     }
   );
 
+  // Conditional update: only update if this call is newer than
+  // or equal to the latest call already recorded.
+  // This prevents an older call's finalization from overwriting
+  // a newer call's customer memory.
+  // If no document matches, returns null (stale finalization detected).
   return await Customer.findOneAndUpdate(
-    { customerId },
+    {
+      customerId,
+      $or: [
+        { latestCallAt: { $exists: false } },
+        { latestCallAt: { $lte: incomingCallEndedAt } },
+      ],
+    },
     { $set: updates },
     {
       returnDocument: "after",

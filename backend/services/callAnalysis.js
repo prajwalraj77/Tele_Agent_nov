@@ -2,23 +2,32 @@
 // CALL ANALYSIS
 // ============================================================
 // Analyzes completed calls and maintains customer history.
+// Post-call analysis: NVIDIA (primary) -> Gemini (fallback chain)
+// Customer memory merge: deterministic Node.js (no external API)
 // ============================================================
 
 const {
   GoogleGenAI,
 } = require("@google/genai");
 
+const axios = require("axios");
+
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
 });
 
+// NVIDIA Configuration (Primary)
+const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
+const NVIDIA_ANALYSIS_MODEL =
+  process.env.NVIDIA_ANALYSIS_MODEL ||
+  "nemotron-3.5-super-vl-120b-a12b";
+const NVIDIA_ANALYSIS_TIMEOUT_MS =
+  parseInt(process.env.NVIDIA_ANALYSIS_TIMEOUT_MS, 10) || 30000;
+
+// Gemini Configuration (Fallback)
 const PRIMARY_ANALYSIS_MODEL =
   process.env.GEMINI_ANALYSIS_MODEL ||
   "gemini-3.8-flash";
-
-const PROFILE_MODEL =
-  process.env.GEMINI_PROFILE_MODEL ||
-  "gemini-3.6-flash";
 
 const FALLBACK_MODELS = (
   process.env.GEMINI_ANALYSIS_FALLBACK_MODELS ||
@@ -28,16 +37,17 @@ const FALLBACK_MODELS = (
   .map((model) => model.trim())
   .filter(Boolean);
 
-const ANALYSIS_MODELS = [
-  PRIMARY_ANALYSIS_MODEL,
-  ...FALLBACK_MODELS,
-].filter(
-  (model, index, array) =>
-    model && array.indexOf(model) === index,
-);
+// Fallback chain: NVIDIA first, then Gemini models
+const ANALYSIS_FALLBACK_CHAIN = [
+  { provider: "nvidia", model: NVIDIA_ANALYSIS_MODEL },
+  { provider: "gemini", model: PRIMARY_ANALYSIS_MODEL },
+  ...FALLBACK_MODELS.map((model) => ({ provider: "gemini", model })),
+].filter((entry) => entry.model);
 
 const ANALYSIS_TIMEOUT_MS = 30000;
-const PROFILE_TIMEOUT_MS = 30000;
+
+// Customer Profile is now deterministic Node.js merge (no external API call)
+// Kept for compatibility with existing exports
 
 const VALID_OUTCOMES = [
   "normal",
@@ -80,7 +90,7 @@ const VALID_LANGUAGES = [
 ];
 
 // ============================================================
-// GENERIC GEMINI REQUEST
+// GEMINI REQUEST (used for fallback)
 // ============================================================
 
 async function generateGeminiContent({
@@ -195,7 +205,138 @@ async function generateGeminiContent({
 }
 
 // ============================================================
-// ANALYSIS MODEL FALLBACK
+// NVIDIA REQUEST (Primary)
+// ============================================================
+
+async function generateNVIDIAContent({
+  model,
+  contents,
+  operationName,
+  timeoutMs = NVIDIA_ANALYSIS_TIMEOUT_MS,
+}) {
+  if (!NVIDIA_API_KEY) {
+    throw new Error("NVIDIA_API_KEY not configured");
+  }
+
+  try {
+    console.log(
+      `NVIDIA ${operationName} request: model=${model}`,
+    );
+
+    const response = await axios.post(
+      "https://integrate.api.nvidia.com/v1/chat/completions",
+      {
+        model,
+        messages: [{ role: "user", content: contents }],
+        temperature: 0.1,
+        max_tokens: 2048,
+        top_p: 0.95,
+      },
+      {
+        timeout: timeoutMs,
+        headers: {
+          Authorization: `Bearer ${NVIDIA_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+      },
+    );
+
+    const text = response.data.choices?.[0]?.message?.content;
+    if (!text) {
+      throw new Error("Empty NVIDIA response");
+    }
+
+    // Return in same format as Gemini response for compatibility
+    return { text };
+  } catch (error) {
+    const message = error?.message || "";
+    const status = error?.response?.status;
+
+    // Don't retry on auth failures
+    if (status === 401 || status === 403) {
+      console.error(
+        `NVIDIA ${operationName} authentication failed (status=${status}). Will fall back to Gemini.`,
+      );
+      throw error;
+    }
+
+    const retryable =
+      status === 429 ||
+      status === 500 ||
+      status === 502 ||
+      status === 503 ||
+      status === 504 ||
+      message
+        .toLowerCase()
+        .includes("timed out") ||
+      error?.code === "ECONNABORTED" ||
+      message
+        .toLowerCase()
+        .includes("timeout");
+
+    console.error(
+      `NVIDIA ${operationName} failed: model=${model}, status=${status}, retryable=${retryable}`,
+    );
+
+    if (error?.response?.data) {
+      console.error(
+        JSON.stringify(error.response.data),
+      );
+    } else {
+      console.error(message);
+    }
+
+    if (!retryable) {
+      throw error;
+    }
+
+    // Single retry for NVIDIA
+    const delay = 2000;
+    console.warn(
+      `Retrying NVIDIA ${operationName} in ${delay}ms...`,
+    );
+
+    await new Promise((resolve) =>
+      setTimeout(resolve, delay),
+    );
+
+    try {
+      const response = await axios.post(
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        {
+          model,
+          messages: [{ role: "user", content: contents }],
+          temperature: 0.1,
+          max_tokens: 2048,
+          top_p: 0.95,
+        },
+        {
+          timeout: timeoutMs,
+          headers: {
+            Authorization: `Bearer ${NVIDIA_API_KEY}`,
+            "Content-Type": "application/json",
+          },
+        },
+      );
+
+      const text = response.data.choices?.[0]?.message?.content;
+      if (!text) {
+        throw new Error("Empty NVIDIA response on retry");
+      }
+
+      return { text };
+    } catch (retryError) {
+      console.error(
+        `NVIDIA ${operationName} retry failed:`,
+        retryError?.message || retryError,
+      );
+      throw retryError;
+    }
+  }
+}
+
+// ============================================================
+// ANALYSIS FALLBACK CHAIN: NVIDIA -> Gemini chain
 // ============================================================
 
 async function generateAnalysisContent(
@@ -203,33 +344,34 @@ async function generateAnalysisContent(
 ) {
   let lastError = null;
 
-  for (
-    let index = 0;
-    index < ANALYSIS_MODELS.length;
-    index++
-  ) {
-    const model =
-      ANALYSIS_MODELS[index];
+  for (let index = 0; index < ANALYSIS_FALLBACK_CHAIN.length; index++) {
+    const entry = ANALYSIS_FALLBACK_CHAIN[index];
+    const { provider, model } = entry;
 
     try {
-      return await generateGeminiContent({
-        model,
-        contents,
-        operationName:
-          "analysis",
-        timeoutMs:
-          ANALYSIS_TIMEOUT_MS,
-        maxRetries: 2,
-      });
+      if (provider === "nvidia") {
+        return await generateNVIDIAContent({
+          model,
+          contents,
+          operationName: "analysis",
+          timeoutMs: NVIDIA_ANALYSIS_TIMEOUT_MS,
+        });
+      } else {
+        return await generateGeminiContent({
+          model,
+          contents,
+          operationName: "analysis",
+          timeoutMs: ANALYSIS_TIMEOUT_MS,
+          maxRetries: 2,
+        });
+      }
     } catch (error) {
       lastError = error;
 
-      if (
-        index <
-        ANALYSIS_MODELS.length - 1
-      ) {
+      if (index < ANALYSIS_FALLBACK_CHAIN.length - 1) {
+        const nextModel = ANALYSIS_FALLBACK_CHAIN[index + 1].model;
         console.warn(
-          `Gemini analysis model ${model} unavailable. Trying fallback model ${ANALYSIS_MODELS[index + 1]}.`,
+          `${provider.toUpperCase()} analysis model ${model} unavailable. Trying fallback model ${nextModel}.`,
         );
       }
     }
@@ -237,28 +379,11 @@ async function generateAnalysisContent(
 
   throw lastError ||
     new Error(
-      "All Gemini analysis models failed.",
+      "All analysis models (NVIDIA + Gemini chain) failed.",
     );
 }
 
-// ============================================================
-// PROFILE MODEL
-// ============================================================
 
-async function generateProfileContent(
-  contents,
-) {
-  return await generateGeminiContent({
-    model:
-      PROFILE_MODEL,
-    contents,
-    operationName:
-      "customer profile",
-    timeoutMs:
-      PROFILE_TIMEOUT_MS,
-    maxRetries: 2,
-  });
-}
 
 // ============================================================
 // JSON EXTRACTION
@@ -968,8 +1093,51 @@ Do not add explanations.
 }
 
 // ============================================================
-// CUSTOMER PROFILE
+// CUSTOMER PROFILE (Deterministic Node.js Merge - No External API)
 // ============================================================
+// Merges previous customer memory with current call analysis
+// without making an additional model request.
+// Canonical stored format:
+//
+// PREVIOUS CUSTOMER CONTEXT:
+// [all historical calls, clean and unwrapped]
+//
+// LATEST CALL:
+// [current call only]
+// ============================================================
+
+// Extracts clean historical content from a summary that may contain
+// nested PREVIOUS CUSTOMER CONTEXT: wrappers and LATEST CALL: sections.
+// Returns only the historical calls as clean text, or null if none.
+function extractHistoricalContent(summary) {
+  if (!summary || typeof summary !== "string") return null;
+
+  const trimmed = summary.trim();
+  if (!trimmed) return null;
+
+  // Strategy: Find the LAST PREVIOUS CUSTOMER CONTEXT: and extract
+  // everything after it. Then remove ALL LATEST CALL: markers and their
+  // section headers, keeping only the actual call content as clean history.
+  const lastPrevIdx = trimmed.lastIndexOf("PREVIOUS CUSTOMER CONTEXT:");
+  if (lastPrevIdx >= 0) {
+    let afterPrev = trimmed.slice(lastPrevIdx + "PREVIOUS CUSTOMER CONTEXT:".length);
+
+    // Remove all LATEST CALL: section markers, keeping only the content
+    // Split by LATEST CALL: delimiter and rejoin with just newlines
+    const parts = afterPrev.split("\n\nLATEST CALL:");
+    if (parts.length > 1) {
+      // First part is content before any LATEST CALL: (may be empty or have content)
+      // Subsequent parts are the content of each LATEST CALL section
+      // Join all parts with double newlines to create clean historical text
+      afterPrev = parts.join("\n\n");
+    }
+
+    return afterPrev.trim();
+  }
+
+  // No wrapper format — treat entire summary as historical content
+  return trimmed;
+}
 
 async function buildCustomerConversationProfile({
   previousSummary = null,
@@ -978,205 +1146,38 @@ async function buildCustomerConversationProfile({
   currentInterestStatus =
     "uncertain",
 }) {
-  if (!currentSummary) {
-    return {
-      summary:
-        previousSummary ||
-        null,
+  // Extract clean historical content from previous summary
+  // (strips any existing wrappers and LATEST CALL sections)
+  const cleanHistory = extractHistoricalContent(previousSummary);
 
-      conversationRate:
-        typeof previousConversationRate ===
-        "number"
-          ? previousConversationRate
-          : null,
-    };
+  // Build canonical format: exactly one PREVIOUS + exactly one LATEST
+  let mergedSummary;
+  if (cleanHistory && currentSummary) {
+    mergedSummary = `PREVIOUS CUSTOMER CONTEXT:\n${cleanHistory}\n\nLATEST CALL:\n${currentSummary}`;
+  } else if (cleanHistory) {
+    mergedSummary = `PREVIOUS CUSTOMER CONTEXT:\n${cleanHistory}`;
+  } else {
+    mergedSummary = currentSummary;
   }
 
-  const previousRate =
-    typeof previousConversationRate ===
-    "number"
+  // Deterministic conversation rate
+  let conversationRate =
+    typeof previousConversationRate === "number"
       ? previousConversationRate
       : 50;
 
-  const previousHistory =
-    previousSummary ||
-    "No previous customer history is available.";
-
-  const prompt = `
-You maintain the overall customer profile for a Tejo EV sales CRM.
-
-Create an updated customer history summary AND overall conversation rate.
-
-The score represents the customer's overall interest and engagement with Tejo EV.
-
-PREVIOUS OVERALL SUMMARY:
-
-${previousHistory}
-
-PREVIOUS OVERALL SCORE:
-
-${previousRate}
-
-LATEST CALL SUMMARY:
-
-${currentSummary}
-
-LATEST CALL INTEREST STATUS:
-
-${currentInterestStatus}
-
-Return ONLY valid JSON:
-
-{
-  "summary": "3 or 4 short lines",
-  "conversationRate": 0
-}
-
-SUMMARY RULES:
-
-- Exactly 3 or 4 short lines.
-- Combine previous history and latest call.
-- Keep important stable information.
-- Keep vehicle/model interest.
-- Keep daily kilometres.
-- Keep routine.
-- Keep use case.
-- Keep charging information.
-- Keep budget.
-- Keep purchase timeline.
-- Keep objections and preferences.
-- Consolidate repeated information.
-- Do not simply append the latest call.
-- Do not invent information.
-
-CONVERSATION RATE:
-
-The rate must be an integer from 0 to 100.
-
-Use the complete customer history.
-
-90-100:
-Very strong and consistent interest.
-
-75-89:
-Clear interest and meaningful buying intent.
-
-60-74:
-Positive interest but still exploring.
-
-40-59:
-Mixed or uncertain engagement.
-
-20-39:
-Weak interest, hesitation, or significant objections.
-
-1-19:
-Very low interest.
-
-0:
-Explicit rejection or request to stop future sales contact.
-
-IMPORTANT:
-
-- Latest call influences the score.
-- Product exploration such as model comparison, pricing,
-  range, battery and specifications is evidence of interest.
-- HOWEVER: Product exploration without an explicit callback request
-  or purchase intent does NOT constitute "confirmed positive interest"
-  for follow-up purposes. A customer asking about range/price and then
-  ending the call because they are busy is exploration, not commitment.
-- Latest uncertainty should not automatically erase strong previous history.
-- Explicit not_interested must always result in 0.
-- Do not use random scores.
-- Do not return decimals.
-`;
-
-  try {
-    const response =
-      await generateProfileContent(
-        prompt,
-      );
-
-    const text =
-      response.text.trim();
-
-    console.log(
-      "Customer profile response:",
-      text,
-    );
-
-    const profile =
-      JSON.parse(
-        extractJsonFromResponse(
-          text,
-        ),
-      );
-
-    let conversationRate =
-      Number(
-        profile.conversationRate,
-      );
-
-    if (
-      !Number.isFinite(
-        conversationRate,
-      )
-    ) {
-      conversationRate =
-        previousRate;
-    }
-
-    conversationRate =
-      Math.round(
-        Math.max(
-          0,
-          Math.min(
-            100,
-            conversationRate,
-          ),
-        ),
-      );
-
-    if (
-      currentInterestStatus ===
-      "not_interested"
-    ) {
-      conversationRate =
-        0;
-    }
-
-    const summary =
-      typeof profile.summary ===
-        "string" &&
-      profile.summary.trim()
-        ? profile.summary.trim()
-        : currentSummary;
-
-    return {
-      summary,
-      conversationRate,
-    };
-  } catch (error) {
-    console.error(
-      "Customer profile generation failed:",
-      error,
-    );
-
-    return {
-      summary:
-        currentSummary ||
-        previousSummary ||
-        null,
-
-      conversationRate:
-        currentInterestStatus ===
-        "not_interested"
-          ? 0
-          : previousConversationRate,
-    };
+  // Adjust rate based on current call interest
+  if (currentInterestStatus === "not_interested") {
+    conversationRate = 0;
+  } else if (currentInterestStatus === "interested") {
+    conversationRate = Math.min(100, conversationRate + 10);
   }
-}
 
+  return {
+    summary: mergedSummary,
+    conversationRate: Math.round(conversationRate),
+  };
+}
 module.exports = {
   analyzeCall,
   buildCustomerConversationProfile,

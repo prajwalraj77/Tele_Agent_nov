@@ -160,6 +160,18 @@ const callSchema = new mongoose.Schema(
       default: null,
     },
 
+    originalCallId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+
+    callbackCallId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+
     // ========================================================
     // SUMMARY / ANALYSIS STATE
     // ========================================================

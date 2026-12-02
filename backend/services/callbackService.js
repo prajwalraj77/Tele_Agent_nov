@@ -145,8 +145,29 @@ async function markCallbackCompleted(
   );
 }
 
+// Marks a callback as failed, resetting it to pending for retry.
+async function markCallbackFailed(
+  callId,
+  reason = "Callback initiation failed",
+) {
+  return await Call.findOneAndUpdate(
+    {
+      callId,
+      callbackStatus: "processing",
+    },
+    {
+      callbackStatus: "pending",
+      callbackReason: reason,
+    },
+    {
+      new: true,
+    },
+  );
+}
+
 module.exports = {
   findDueCallbacks,
   markCallbackProcessing,
   markCallbackCompleted,
+  markCallbackFailed,
 };

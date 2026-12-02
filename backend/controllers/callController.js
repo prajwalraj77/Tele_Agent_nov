@@ -30,18 +30,15 @@ const {
   createBulkCall,
   getBulkCall,
   listBulkCalls,
-  pauseBulkCall,
-  resumeBulkCall,
-  cancelBulkCall,
   startBulkCallCampaign,
 } = require("../services/bulkCall/bulkCallService");
 
 // Bulk call processor (sequential campaign engine)
 const {
   getActiveBulkStatus,
-} = require("../services/call/bulkCallProcessor");
-
-const {
+  pauseBulkCall,
+  resumeBulkCall,
+  cancelBulkCall,
   waitForCallCompletion,
   processBulkCall,
 } = require("../services/call/bulkCallProcessor");

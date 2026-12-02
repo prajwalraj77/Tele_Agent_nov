@@ -783,6 +783,28 @@ async function finalizeCall({
       );
       console.log("");
 
+      // ----------------------------------------------------------
+      // IF THIS IS A CALLBACK ATTEMPT, MARK ORIGINAL CALLBACK COMPLETED
+      // ----------------------------------------------------------
+      if (call.originalCallId) {
+        try {
+          const { updateCall } = require("../callService");
+          await updateCall(call.originalCallId, {
+            callbackStatus: "completed",
+          });
+          console.log(
+            "Original callback request marked completed:",
+            call.originalCallId
+          );
+        } catch (callbackUpdateError) {
+          console.error(
+            "Failed to update original callback status:",
+            callbackUpdateError.message
+          );
+          // Non-fatal - log but don't fail the finalization
+        }
+      }
+
       return updatedCall;
     }
 
@@ -894,7 +916,30 @@ async function finalizeCall({
     );
     console.log("");
 
-    return updatedCall;
+    
+      // ----------------------------------------------------------
+      // IF THIS IS A CALLBACK ATTEMPT, MARK ORIGINAL CALLBACK COMPLETED
+      // ----------------------------------------------------------
+      if (call.originalCallId) {
+        try {
+          const { updateCall } = require("../callService");
+          await updateCall(call.originalCallId, {
+            callbackStatus: "completed",
+          });
+          console.log(
+            "Original callback request marked completed:",
+            call.originalCallId
+          );
+        } catch (callbackUpdateError) {
+          console.error(
+            "Failed to update original callback status:",
+            callbackUpdateError.message
+          );
+          // Non-fatal - log but don't fail the finalization
+        }
+      }
+
+return updatedCall;
   } catch (
     error
   ) {
@@ -1010,63 +1055,25 @@ async function updateCustomerAfterFinalization(
     null;
 
   // ========================================================
-  // CUSTOMER PROFILE
+  // CUSTOMER PROFILE (Deterministic Node.js Merge - No External API)
+  // ========================================================
+  // buildCustomerConversationProfile now does the merge in Node.js
+  // without calling any external model.
   // ========================================================
 
   if (
     analysis &&
     analysis.summary
   ) {
-    try {
-      const customerProfile =
-        await withTimeout(
-          buildCustomerConversationProfile({
-            previousSummary:
-              conversationSummary,
+    const customerProfile = await buildCustomerConversationProfile({
+      previousSummary: conversationSummary,
+      previousConversationRate: conversationRate,
+      currentSummary: analysis.summary,
+      currentInterestStatus: analysis.interestStatus,
+    });
 
-            previousConversationRate:
-              conversationRate,
-
-            currentSummary:
-              analysis.summary,
-
-            currentInterestStatus:
-              analysis.interestStatus,
-          }),
-
-          30000,
-
-          {
-            summary:
-              analysis.summary,
-
-            conversationRate:
-              conversationRate,
-          },
-        );
-
-      conversationSummary =
-        customerProfile.summary ||
-        analysis.summary;
-
-      conversationRate =
-        customerProfile.conversationRate;
-    } catch (
-      error
-    ) {
-      console.error(
-        "Customer profile generation failed. Using fallback:",
-        error,
-      );
-
-      conversationSummary =
-        analysis.summary ||
-        conversationSummary;
-
-      conversationRate =
-        customer?.conversationRate ??
-        null;
-    }
+    conversationSummary = customerProfile.summary;
+    conversationRate = customerProfile.conversationRate;
   }
 
   const explicitlyNotInterested =
@@ -1081,89 +1088,176 @@ async function updateCustomerAfterFinalization(
   }
 
   // ========================================================
-  // SAVE CUSTOMER
+  // SAVE CUSTOMER (with retry on stale finalization)
   // ========================================================
 
-  try {
-    await withTimeout(
-      updateCustomerAfterCall(
-        customerId,
+  // If updateCustomerAfterCall returns null, it means a newer call
+  // has already updated the customer. We need to re-read, re-merge,
+  // and retry to preserve both calls' information.
+  let customerUpdateResult = null;
+  let retryCount = 0;
+  const maxRetries = 3;
 
-        {
-          customerName:
-            analysis?.customerName ||
-            null,
+  // Variables that may be updated on retry
+  let currentCallData = {
+    ...(call.toObject?.() || call),
+    callId: updatedCall?.callId || call.callId,
+    customerId,
+    endedAt,
+    followUpDate:
+      followUpRequired && analysis?.callbackDate
+        ? buildFollowUpDate(analysis.callbackDate)
+        : null,
+    followUpAt:
+      followUpRequired && analysis?.callbackDate && analysis?.callbackTime
+        ? buildFollowUpAt(analysis.callbackDate, analysis.callbackTime)
+        : null,
+  };
 
-          ...(analysis ||
-            {}),
+  let currentAnalysis = {
+    customerName: analysis?.customerName || null,
+    ...(analysis || {}),
+    interestStatus:
+      explicitlyNotInterested
+        ? "not_interested"
+        : interestStatus || "uncertain",
+    followUpRequired,
+    callbackReason: followUpRequired ? callbackReason : null,
+  };
 
-          interestStatus:
-            explicitlyNotInterested
-              ? "not_interested"
-              : interestStatus ||
-                "uncertain",
-
-          followUpRequired,
-
-          callbackReason:
-            followUpRequired
-              ? callbackReason
-              : null,
-        },
-
-        {
-          ...(call.toObject?.() ||
-            call),
-
-          callId:
-            updatedCall?.callId ||
-            call.callId,
-
+  while (retryCount <= maxRetries) {
+    try {
+      customerUpdateResult = await withTimeout(
+        updateCustomerAfterCall(
           customerId,
+          currentAnalysis,
+          currentCallData,
+          conversationSummary,
+          conversationRate,
+        ),
 
-          endedAt,
+        10000,
 
-          followUpDate:
-            followUpRequired &&
-            analysis?.callbackDate
-              ? buildFollowUpDate(
-                  analysis.callbackDate,
-                )
-              : null,
+        null,
+      );
 
-          followUpAt:
-            followUpRequired &&
-            analysis?.callbackDate &&
-            analysis?.callbackTime
-              ? buildFollowUpAt(
-                  analysis.callbackDate,
-                  analysis.callbackTime,
-                )
-              : null,
-        },
+      if (customerUpdateResult) {
+        // Success - customer updated
+        console.log(
+          "CUSTOMER RECORD SAVED.",
+        );
+        break;
+      }
 
-        conversationSummary,
+      // customerUpdateResult is null - stale finalization detected
+      // A newer call has already updated the customer.
+      // Re-read customer, re-merge conversation summary, and retry.
+      retryCount++;
 
-        conversationRate,
-      ),
+      if (retryCount > maxRetries) {
+        console.error(
+          `Customer update failed after ${maxRetries} retries: newer call keeps overwriting. Giving up.`,
+        );
+        throw new Error(
+          `Customer update failed after ${maxRetries} retries due to concurrent newer calls.`,
+        );
+      }
 
-      10000,
+      console.warn(
+        `Stale finalization detected (attempt ${retryCount}/${maxRetries}). Re-reading customer and re-merging...`,
+      );
 
-      null,
-    );
+      // Re-read the latest customer document
+      const latestCustomer = await Customer.findOne(
+        { customerId },
+      ).lean();
 
-    console.log(
-      "CUSTOMER RECORD SAVED.",
-    );
-  } catch (
-    error
-  ) {
-    console.error(
-      "Customer update failed, but Call is already saved:",
-      error,
-    );
+      if (!latestCustomer) {
+        console.error(
+          "Customer not found on retry.",
+        );
+        throw new Error(
+          "Customer not found during retry.",
+        );
+      }
 
-    throw error;
+      // Re-merge: combine the latest customer memory with this call's analysis
+      const latestConversationSummary =
+        latestCustomer.conversationSummary ||
+        latestCustomer.latestSummary ||
+        null;
+
+      const latestConversationRate =
+        typeof latestCustomer.conversationRate ===
+          "number"
+          ? latestCustomer.conversationRate
+          : null;
+
+      // Merge this call's summary with the latest customer memory
+      // using the same logic as buildCustomerConversationProfile fallback
+      if (analysis && analysis.summary) {
+        if (
+          latestConversationSummary &&
+          analysis.summary
+        ) {
+          conversationSummary = `PREVIOUS CUSTOMER CONTEXT:
+${latestConversationSummary}
+
+LATEST CALL:
+${analysis.summary}`;
+        } else if (latestConversationSummary) {
+          conversationSummary = latestConversationSummary;
+        } else {
+          conversationSummary = analysis.summary;
+        }
+
+        conversationRate =
+          explicitlyNotInterested
+            ? 0
+            : latestConversationRate;
+      }
+
+      // CRITICAL FIX: For the retry to succeed, we must use the LATEST
+      // customer's latestCallAt as the endedAt so the conditional update
+      // ($lte) passes. We also preserve the latest customer's
+      // latestCallId, follow-up state, doNotCall, and interestStatus
+      // by passing them in callData/analysis. This ensures we only
+      // append our conversation summary without overwriting the newer
+      // call's metadata.
+      currentCallData = {
+        ...(call.toObject?.() || call),
+        callId: latestCustomer.latestCallId || call.callId,
+        customerId,
+        // Use the LATEST call's endedAt so conditional update passes
+        endedAt: latestCustomer.latestCallAt || endedAt,
+        // Preserve latest customer's follow-up state
+        followUpDate: latestCustomer.followUpDate || null,
+        followUpAt: latestCustomer.followUpAt || null,
+      };
+
+      currentAnalysis = {
+        customerName: analysis?.customerName || null,
+        ...(analysis || {}),
+        // Preserve latest customer's interest status and follow-up state
+        interestStatus: latestCustomer.interestStatus || interestStatus || "uncertain",
+        followUpRequired: latestCustomer.followUpRequired || false,
+        callbackReason: latestCustomer.callbackReason || null,
+        // Do NOT force callOutcome from older call - let latest customer's
+        // interestStatus determine doNotCall. This prevents an older
+        // "not_interested" from overriding a newer "interested" state.
+        // The conversation summary merge already preserves the older call's
+        // "not_interested" context for the AI.
+        callOutcome: undefined,
+      };
+
+    } catch (error) {
+      console.error(
+        "Customer update failed, but Call is already saved:",
+        error,
+      );
+
+      throw error;
+    }
   }
 
   return updatedCall;

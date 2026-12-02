@@ -23,6 +23,7 @@ async function createCall({
   callbackReason = null,
   nextAction = null,
   summaryStatus = "pending",
+  bulkId = null,
 }) {
   return await Call.create({
     callId,
@@ -46,6 +47,7 @@ async function createCall({
     callbackReason,
     nextAction,
     summaryStatus,
+    bulkId,
   });
 }
 
