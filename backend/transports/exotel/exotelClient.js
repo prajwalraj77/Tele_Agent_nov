@@ -142,6 +142,7 @@ function createExotelClient(ws, state) {
           state.firstExotelAudioAt - state.callStartedAt,
           "ms",
         );
+        console.log(`[TIMING] exotel_first_audio_send ${Date.now()}`);
       }
 
       return true;

@@ -79,6 +79,8 @@ function createExotelCallManager({
       return state.callContextPromise;
     }
 
+    console.log(`[TIMING] hydrate_call_context_start ${Date.now()} callSid=${state.callSid}`);
+
     state.callContextPromise = (async () => {
       try {
         const existingCall = await getCallByExternalSid(state.callSid);
@@ -170,6 +172,8 @@ function createExotelCallManager({
 
         console.log("Call context hydrated from Exotel event:", state.callSid);
 
+        console.log(`[TIMING] hydrate_call_context_end ${Date.now()} callSid=${state.callSid}`);
+
         return state.callContext;
       } finally {
         state.callContextPromise = null;
@@ -224,6 +228,8 @@ function createExotelCallManager({
 
         console.log("Customer name:", state.callContext.customerName);
 
+        console.log(`[TIMING] create_voice_agent_start ${Date.now()} callSid=${state.callSid}`);
+
         const agent = await createVoiceAgent({
           customerExists: Boolean(state.callContext.customerExists),
 
@@ -269,7 +275,8 @@ function createExotelCallManager({
             }
 
             if (transcript?.text) {
-              console.log(`Gemini ${transcript.type}: ${transcript.text}`);
+              const label = transcript.type === "user" ? "CUSTOMER" : "AGENT";
+              console.log(`[VOICE] ${label}: ${transcript.text}`);
             }
           },
 
@@ -376,6 +383,8 @@ function createExotelCallManager({
         }
 
         state.voiceAgent = agent;
+
+        console.log(`[TIMING] create_voice_agent_end ${Date.now()} callSid=${state.callSid}`);
 
         console.log("=================================");
 

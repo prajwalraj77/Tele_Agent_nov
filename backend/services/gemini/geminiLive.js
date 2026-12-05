@@ -79,6 +79,21 @@ async function createGeminiLiveSession({
   let responseActive = false;
   let session = null;
   let endCallSignaled = false;
+  let firstAudioLogged = false;
+
+  // Transcript buffers for safe accumulation
+  let customerTranscriptBuffer = "";
+  let agentTranscriptBuffer = "";
+  let customerTurnId = 0;
+  let agentTurnId = 0;
+  let eventSequence = 0;
+
+  // Per-buffer flush tracking (prevents duplicate flush of same utterance)
+  let customerFlushed = false;
+  let agentFlushed = false;
+
+  // Session-closed state (prevents events after genuine session termination)
+  let sessionClosed = false;
 
   let resolveReady;
   let rejectReady;
@@ -119,6 +134,89 @@ async function createGeminiLiveSession({
       true;
 
     rejectReady(error);
+  }
+
+  // Flush customer transcript buffer with status
+  function flushCustomerTranscript(status) {
+    // Prevent duplicate flush of same utterance
+    if (customerFlushed || sessionClosed) {
+      return null;
+    }
+    if (!customerTranscriptBuffer) {
+      return null;
+    }
+
+    eventSequence++;
+    const turnId = ++customerTurnId;
+    const transcript = {
+      type: "user",
+      text: customerTranscriptBuffer.trim(),
+      status,
+      turnId,
+      timestamp: Date.now(),
+      eventSequence: eventSequence++,
+    };
+    if (status === "completed" && onTranscript) {
+      onTranscript(transcript);
+    } else if ((status === "incomplete" || status === "interrupted") && onTranscript) {
+      onTranscript(transcript);
+    }
+    customerTranscriptBuffer = "";
+    customerFlushed = true; // Mark this utterance as flushed
+    return turnId;
+  }
+
+  // Flush agent transcript buffer with status
+  function flushAgentTranscript(status) {
+    // Prevent duplicate flush of same utterance
+    if (agentFlushed || sessionClosed) {
+      return null;
+    }
+    if (!agentTranscriptBuffer) {
+      return null;
+    }
+
+    eventSequence++;
+    const turnId = ++agentTurnId;
+    const transcript = {
+      type: "assistant",
+      text: agentTranscriptBuffer.trim(),
+      status,
+      turnId,
+      timestamp: Date.now(),
+      eventSequence: eventSequence++,
+    };
+    if (status === "completed" && onTranscript) {
+      onTranscript(transcript);
+    } else if ((status === "incomplete" || status === "interrupted") && onTranscript) {
+      onTranscript(transcript);
+    }
+    agentTranscriptBuffer = "";
+    agentFlushed = true; // Mark this utterance as flushed
+    return turnId;
+  }
+
+  // Finalize all pending transcripts on session close
+  function finalizeTranscripts() {
+    if (sessionClosed) return;
+
+    if (customerTranscriptBuffer) {
+      flushCustomerTranscript("incomplete");
+    }
+    if (agentTranscriptBuffer) {
+      flushAgentTranscript("incomplete");
+    }
+
+    sessionClosed = true;
+  }
+
+  // Reset flushed flags when a new utterance begins
+  function resetCustomerFlushed() {
+    customerFlushed = false;
+  }
+
+  function resetAgentFlushed() {
+    agentFlushed = false;
   }
 
   const systemInstruction =
@@ -168,6 +266,8 @@ async function createGeminiLiveSession({
   );
 
   try {
+    console.log(`[TIMING] gemini_session_create_start ${Date.now()}`);
+
     session =
       await ai.live.connect({
         model:
@@ -193,34 +293,8 @@ async function createGeminiLiveSession({
                 text:
                   systemInstruction,
               },
-
-              {
-                text: `
-LANGUAGE EXECUTION RULE:
-
-The customer's latest spoken language determines the next response language.
-
-Start the call in natural Bangalore Kannada mixed with everyday English.
-
-After the customer speaks, automatically follow the customer's Indian language.
-
-Use natural regional-language + English code-switching.
-
-Never announce a language change.
-
-Never ask permission to change language.
-
-Never use non-Indian foreign languages.
-
-Do not produce formal textbook speech.
-
-Speak naturally like a normal person on a phone call.
-`,
-              },
             ],
-          },
-
-          inputAudioTranscription: {},
+          },inputAudioTranscription: {},
 
           outputAudioTranscription: {},
 
@@ -253,6 +327,8 @@ Speak naturally like a normal person on a phone call.
             console.log(
               "=================================",
             );
+
+            console.log(`[TIMING] gemini_session_ready ${Date.now()}`);
 
             resolveReadyOnce();
           },
@@ -400,8 +476,13 @@ Speak naturally like a normal person on a phone call.
                 serverContent.interrupted ===
                 true
               ) {
+                // Preserve agent transcript as interrupted
+                flushAgentTranscript("interrupted");
+                // Do NOT flush customer buffer - customer may continue speaking
+
                 responseActive =
                   false;
+                firstAudioLogged = false;
 
                 console.log(
                   "GEMINI RESPONSE INTERRUPTED",
@@ -425,6 +506,9 @@ Speak naturally like a normal person on a phone call.
               ) {
                 responseActive =
                   true;
+                firstAudioLogged = false;
+
+                console.log(`[TIMING] gemini_response_start ${Date.now()}`);
 
                 onResponseStart?.();
               }
@@ -441,6 +525,11 @@ Speak naturally like a normal person on a phone call.
                   part.inlineData
                     ?.data
                 ) {
+                  if (!firstAudioLogged) {
+                    console.log(`[TIMING] gemini_first_audio ${Date.now()}`);
+                    firstAudioLogged = true;
+                  }
+
                   onAudio?.(
                     part
                       .inlineData
@@ -454,15 +543,18 @@ Speak naturally like a normal person on a phone call.
                   .inputTranscription
                   ?.text
               ) {
-                onTranscript?.({
-                  type:
-                    "user",
+                const transcription = serverContent.inputTranscription;
+                // If previous customer utterance was flushed, start fresh
+                if (customerFlushed) {
+                  resetCustomerFlushed();
+                }
+                // Accumulate customer transcription text
+                customerTranscriptBuffer += transcription.text;
 
-                  text:
-                    serverContent
-                      .inputTranscription
-                      .text,
-                });
+                // Check for completion boundary
+                if (transcription.finished === true) {
+                  flushCustomerTranscript("completed");
+                }
               }
 
               if (
@@ -470,15 +562,18 @@ Speak naturally like a normal person on a phone call.
                   .outputTranscription
                   ?.text
               ) {
-                onTranscript?.({
-                  type:
-                    "assistant",
+                const transcription = serverContent.outputTranscription;
+                // If previous agent utterance was flushed, start fresh
+                if (agentFlushed) {
+                  resetAgentFlushed();
+                }
+                // Accumulate agent transcription text
+                agentTranscriptBuffer += transcription.text;
 
-                  text:
-                    serverContent
-                      .outputTranscription
-                      .text,
-                });
+                // Check for completion boundary
+                if (transcription.finished === true) {
+                  flushAgentTranscript("completed");
+                }
               }
 
               if (
@@ -486,11 +581,20 @@ Speak naturally like a normal person on a phone call.
                   .turnComplete ===
                 true
               ) {
+                console.log(`[TIMING] gemini_turn_detected ${Date.now()}`);
+
+                // Fallback: if agent buffer has content but no finished flag, preserve as incomplete
+                if (agentTranscriptBuffer && !sessionClosed) {
+                  flushAgentTranscript("incomplete");
+                }
+                // Note: Do NOT flush customer buffer on turnComplete - customer boundary is finished flag
+
                 if (
                   responseActive
                 ) {
                   responseActive =
                     false;
+                  firstAudioLogged = false;
 
                   onResponseComplete?.();
                 }
@@ -534,6 +638,9 @@ Speak naturally like a normal person on a phone call.
                   ),
                 );
               }
+
+              // Finalize any pending transcripts
+              finalizeTranscripts();
 
               onClose?.(
                 event,
@@ -668,6 +775,9 @@ Speak naturally like a normal person on a phone call.
 
         responseActive =
           false;
+
+        // Finalize any pending transcripts
+        finalizeTranscripts();
 
         try {
           session?.close();

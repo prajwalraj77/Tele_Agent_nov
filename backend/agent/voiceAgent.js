@@ -144,6 +144,7 @@ async function createVoiceAgent({
     );
 
     // Trigger the initial inbound greeting.
+    console.log(`[TIMING] greeting_send ${Date.now()}`);
     geminiSession.sendText(greeting);
 
     // ========================================================

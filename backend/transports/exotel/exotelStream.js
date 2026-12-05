@@ -147,6 +147,9 @@ async function handleExotelConnection(
     firstExotelAudioAt:
       null,
 
+    lastCustomerAudioChunkAt:
+      null,
+
     noResponseTimer:
       null,
 
@@ -724,6 +727,8 @@ async function handleExotelConnection(
             "Exotel WebSocket connected.",
           );
 
+          console.log(`[TIMING] exotel_ws_connected ${Date.now()} callSid=${state.callSid}`);
+
           client.setStreamSid(
             data.stream_sid ||
               data.streamSid ||
@@ -750,6 +755,8 @@ async function handleExotelConnection(
           console.log(
             "=================================",
           );
+
+          console.log(`[TIMING] exotel_start_event ${Date.now()} callSid=${state.callSid}`);
 
           client.setStreamSid(
             data.stream_sid ||
@@ -834,10 +841,14 @@ async function handleExotelConnection(
             "Starting Voice Agent...",
           );
 
+          console.log(`[TIMING] ensure_voice_agent_start ${Date.now()} callSid=${state.callSid} source=start`);
+
           const agent =
             await callManager.ensureVoiceAgent(
               data,
             );
+
+          console.log(`[TIMING] ensure_voice_agent_end ${Date.now()} callSid=${state.callSid} source=start`);
 
           console.log(
             "Voice Agent ready after:",
@@ -929,8 +940,11 @@ async function handleExotelConnection(
                 customerAudio,
               );
             }
-          }
 
+          state.lastCustomerAudioChunkAt = Date.now();
+          // customer_last_audio_chunk timing removed - too noisy per packet
+
+        }
           return;
         }
 

@@ -16,10 +16,6 @@ const {
   getCustomerContext,
 } = require("./customer/customerContext");
 
-const {
-  initiateExotelFlowCall,
-} = require("../transports/exotel/exotelCallService");
-
 
 async function checkCallbacks() {
 
@@ -153,84 +149,30 @@ async function checkCallbacks() {
       }
 
       // ----------------------------------------------------------
-      // INITIATE EXOTEL CALL
+      // CALLBACK CALL RECORD CREATED - MANUAL DISPATCH REQUIRED
       // ----------------------------------------------------------
-      let exotelResult = null;
-
-      try {
-        // Get customer context for Exotel
-        const customerContext = await getCustomerContext(
-          processingCall.phoneNumber
-        );
-
-        exotelResult = await initiateExotelFlowCall({
-          phoneNumber: processingCall.phoneNumber,
-          callId: callbackCallId,
-          customerId: processingCall.customerId,
-          customerName: customerContext.customerName,
-          firstName: customerContext.firstName,
-          previousSummary: customerContext.previousSummary,
-          customerExists: customerContext.customerExists,
-        });
-
-        if (!exotelResult?.callSid) {
-          throw new Error("Exotel did not return a call SID");
-        }
-
-        console.log(
-          "Exotel callback call initiated:",
-          callbackCallId,
-          "SID:",
-          exotelResult.callSid
-        );
-      } catch (exotelError) {
-        console.error(
-          "Exotel callback initiation failed:",
-          exotelError.message
-        );
-
-        // Mark the callback call as failed
-        if (callbackCall) {
-          await updateCall(callbackCallId, {
-            status: "failed",
-            endedAt: new Date(),
-            summaryStatus: "failed",
-          });
-        }
-
-        // Reset original callback to pending for retry
-        await markCallbackFailed(
-          processingCall.callId,
-          `Exotel initiation failed: ${exotelError.message}`,
-        );
-
-        continue;
-      }
-
-      // ----------------------------------------------------------
-      // STORE EXOTEL SID ON NEW CALLBACK CALL
-      // ----------------------------------------------------------
+      // Automatic outbound dialing is disabled. The callback call
+      // record is created and marked as pending manual dispatch.
+      // Operators must manually initiate the outbound call via
+      // the dashboard or API.
       await updateCall(callbackCallId, {
-        externalCallSid: exotelResult.callSid,
-        status: "initiated",
+        status: "pending_dispatch",
+        callbackStatus: "pending_dispatch",
       });
 
-      // ----------------------------------------------------------
-      // LINK ORIGINAL CALLBACK TO NEW CALLBACK CALL
-      // ----------------------------------------------------------
+      // Link original callback to new callback call
       await updateCall(processingCall.callId, {
-        callbackStatus: "processing",
+        callbackStatus: "pending_dispatch",
         callbackCallId: callbackCallId,
       });
 
       console.log(
-        "Callback fully dispatched:",
+        "Callback call record created for manual dispatch:",
         "original=",
         processingCall.callId,
         "attempt=",
         callbackCallId,
-        "exotelSID=",
-        exotelResult.callSid
+        "status=pending_dispatch"
       );
 
     }

@@ -222,6 +222,21 @@ async function initiateCall(req, res) {
           : "Call initiated for new customer.",
     });
   } catch (error) {
+    // Explicitly handle DO_NOT_CALL errors from the outbound service
+    if (error?.code === "DO_NOT_CALL") {
+      console.warn(
+        "Outbound call blocked - DO_NOT_CALL:",
+        error.customerPhoneNumber || "unknown"
+      );
+
+      return res.status(409).json({
+        success: false,
+        code: "DO_NOT_CALL",
+        message:
+          "Outbound calling is restricted for this customer because they previously indicated they are not interested.",
+      });
+    }
+
     console.error(
       "Exotel outbound call failed:",
       error.response?.data ||
