@@ -4,21 +4,19 @@
 // Handles Gemini Live audio, transcripts, interruptions, and tools.
 // ============================================================
 
-const {
-  GoogleGenAI,
-  Modality,
-} = require("@google/genai");
+const { GoogleGenAI, Modality } = require("@google/genai");
 
-const {
-  buildSystemInstruction,
-} = require("./geminiPrompts");
+const { buildSystemInstruction } = require("./geminiPrompts");
+
+const { detectLanguage } = require("../language/detector");
+
+const { callMonitor } = require("../call/monitor");
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
 });
 
-const MODEL =
-  "gemini-3.1-flash-live-preview";
+const MODEL = "gemini-3.1-flash-live-preview";
 
 const END_CALL_TOOL = {
   name: "endCall",
@@ -50,9 +48,7 @@ const END_CALL_TOOL = {
       },
     },
 
-    required: [
-      "reason",
-    ],
+    required: ["reason"],
 
     additionalProperties: false,
   },
@@ -64,6 +60,8 @@ async function createGeminiLiveSession({
   firstName = null,
   previousSummary = null,
   direction = "inbound",
+  callId = null,
+  callSid = null,
 
   onAudio,
   onTranscript,
@@ -73,6 +71,11 @@ async function createGeminiLiveSession({
   onEndCall,
   onError,
   onClose,
+
+  // Voice configuration
+  voiceName = "Kore",
+  speakingStyle = "professional",
+  customSpeakingInstructions = "",
 }) {
   let closed = false;
   let opened = false;
@@ -95,105 +98,257 @@ async function createGeminiLiveSession({
   // Session-closed state (prevents events after genuine session termination)
   let sessionClosed = false;
 
+  // Live conversation logging state
+  let liveConversationHeaderLogged = false;
+  let currentLanguage = "kn";
+  let wasInterrupted = false;
+
+  // Greeting protection state: buffer customer audio while the initial
+  // Kannada greeting is being generated, so the model's first response
+  // is not interrupted by concurrent realtime audio input.
+  let greetingInProgress = false;
+  let greetingAudioBuffer = [];
+  const GREETING_BUFFER_MAX = 100; // ~2 seconds of 20ms audio frames
+
+  // Language switch hysteresis: require multiple consistent detections
+  // before switching away from Kannada, to avoid flipping on short or
+  // ambiguous utterances.
+  let pendingLanguageSwitch = null;
+  let languageSwitchConfirmations = 0;
+  const LANGUAGE_SWITCH_CONFIRMATIONS_REQUIRED = 2;
+
   let resolveReady;
   let rejectReady;
 
-  const readyPromise =
-    new Promise(
-      (resolve, reject) => {
-        resolveReady =
-          resolve;
+  const readyPromise = new Promise((resolve, reject) => {
+    resolveReady = resolve;
 
-        rejectReady =
-          reject;
-      },
-    );
+    rejectReady = reject;
+  });
 
-  let readySettled =
-    false;
+  let readySettled = false;
 
   function resolveReadyOnce() {
     if (readySettled) {
       return;
     }
 
-    readySettled =
-      true;
+    readySettled = true;
 
     resolveReady();
   }
 
-  function rejectReadyOnce(
-    error,
-  ) {
+  function rejectReadyOnce(error) {
     if (readySettled) {
       return;
     }
 
-    readySettled =
-      true;
+    readySettled = true;
 
     rejectReady(error);
   }
+
+  // ============================================================
+  // TRANSCRIPT HELPER FUNCTIONS (session-scoped)
+  // ============================================================
 
   // Flush customer transcript buffer with status
   function flushCustomerTranscript(status) {
     // Prevent duplicate flush of same utterance
     if (customerFlushed || sessionClosed) {
-      return null;
+      return { hadContent: false };
     }
     if (!customerTranscriptBuffer) {
-      return null;
+      return { hadContent: false };
     }
 
+    const customerText = customerTranscriptBuffer.trim();
+    if (!customerText) {
+      // Buffer only contains whitespace, don't print empty transcript
+      customerTranscriptBuffer = "";
+      customerFlushed = true;
+      return { hadContent: false };
+    }
+
+    // Detect language from customer speech - only switch on high/medium confidence
+    const detection = detectLanguage(customerText);
+
+    if (detection.language && detection.language !== currentLanguage) {
+      if (detection.confidence === 'high') {
+        // Clear, unambiguous signal: switch immediately.
+        pendingLanguageSwitch = null;
+        languageSwitchConfirmations = 0;
+        console.log(
+          "[LANGUAGE SWITCH]",
+          `from=${currentLanguage}`,
+          `to=${detection.language}`,
+          `confidence=${detection.confidence}`,
+          `evidence=${JSON.stringify(detection.evidence)}`,
+        );
+        currentLanguage = detection.language;
+      } else if (detection.confidence === 'medium') {
+        // Require multiple consistent medium-confidence detections before
+        // switching, to avoid flipping on short or ambiguous utterances.
+        if (pendingLanguageSwitch === detection.language) {
+          languageSwitchConfirmations += 1;
+        } else {
+          pendingLanguageSwitch = detection.language;
+          languageSwitchConfirmations = 1;
+        }
+
+        if (
+          languageSwitchConfirmations >=
+          LANGUAGE_SWITCH_CONFIRMATIONS_REQUIRED
+        ) {
+          console.log(
+            "[LANGUAGE SWITCH]",
+            `from=${currentLanguage}`,
+            `to=${detection.language}`,
+            `confidence=${detection.confidence}`,
+            `evidence=${JSON.stringify(detection.evidence)}`,
+          );
+          currentLanguage = detection.language;
+          pendingLanguageSwitch = null;
+          languageSwitchConfirmations = 0;
+        }
+      }
+      // Low confidence: never switch. Keep current language.
+    } else if (detection.language && detection.language === currentLanguage) {
+      // Same language confirmed: clear any pending switch.
+      pendingLanguageSwitch = null;
+      languageSwitchConfirmations = 0;
+    }
+    // detection.language === null (unsupported/ambiguous): keep current language.
+
     eventSequence++;
+    const currentSequence = eventSequence;
     const turnId = ++customerTurnId;
     const transcript = {
       type: "user",
-      text: customerTranscriptBuffer.trim(),
+      text: customerText,
       status,
       turnId,
       timestamp: Date.now(),
-      eventSequence: eventSequence++,
+      eventSequence: currentSequence,
+      languageCode: currentLanguage,
+      detectedLanguage: detection.language,
+      detectedOutcome: detection.outcome,
+      detectionConfidence: detection.confidence,
     };
-    if (status === "completed" && onTranscript) {
-      onTranscript(transcript);
-    } else if ((status === "incomplete" || status === "interrupted") && onTranscript) {
+    if (onTranscript) {
       onTranscript(transcript);
     }
+
+    // Emit customer transcript monitoring event
+    if (callId && callMonitor) {
+      callMonitor.customerTranscript(callId, {
+        text: customerText,
+        languageCode: currentLanguage,
+        detectedLanguage: detection.language,
+        detectedOutcome: detection.outcome,
+        detectionConfidence: detection.confidence,
+        turnId,
+        eventSequence: currentSequence,
+        timestamp: Date.now(),
+      });
+      // Estimate tokens for customer input
+      callMonitor.tokenUsage(callId, {
+        inputTokens: Math.ceil(customerText.length / 4),
+        outputTokens: 0,
+        source: "estimate",
+        isEstimate: true,
+      });
+    }
+
+    // Log customer speech in chronological conversation format
+    // Always display transcript (not behind debug flag)
+    if (!liveConversationHeaderLogged) {
+      console.log("");
+      console.log("========================================");
+      console.log("LIVE CONVERSATION");
+      console.log("========================================");
+      liveConversationHeaderLogged = true;
+    }
+    console.log("");
+    console.log(`[CUSTOMER - ${currentLanguage}]`);
+    console.log(customerText);
     customerTranscriptBuffer = "";
     customerFlushed = true; // Mark this utterance as flushed
-    return turnId;
+    return { hadContent: true, turnId };
   }
 
   // Flush agent transcript buffer with status
   function flushAgentTranscript(status) {
     // Prevent duplicate flush of same utterance
     if (agentFlushed || sessionClosed) {
-      return null;
+      return { hadContent: false };
     }
     if (!agentTranscriptBuffer) {
-      return null;
+      return { hadContent: false };
+    }
+    const trimmedText = agentTranscriptBuffer.trim();
+    if (!trimmedText) {
+      // Buffer only contains whitespace, don't print empty transcript
+      agentTranscriptBuffer = "";
+      agentFlushed = true;
+      return { hadContent: false };
     }
 
     eventSequence++;
+    const currentSequence = eventSequence;
     const turnId = ++agentTurnId;
     const transcript = {
       type: "assistant",
-      text: agentTranscriptBuffer.trim(),
+      text: trimmedText,
       status,
       turnId,
       timestamp: Date.now(),
-      eventSequence: eventSequence++,
+      eventSequence: currentSequence,
+      languageCode: currentLanguage,
+      detectedLanguage: currentLanguage,
+      detectedOutcome: "SUPPORTED_HIGH",
+      detectionConfidence: "high",
     };
-    if (status === "completed" && onTranscript) {
-      onTranscript(transcript);
-    } else if ((status === "incomplete" || status === "interrupted") && onTranscript) {
+    if (onTranscript) {
       onTranscript(transcript);
     }
+
+    // Emit AI transcript monitoring event
+    if (callId && callMonitor) {
+      callMonitor.aiTranscript(callId, {
+        text: trimmedText,
+        languageCode: currentLanguage,
+        detectedLanguage: currentLanguage,
+        detectedOutcome: "SUPPORTED_HIGH",
+        detectionConfidence: "high",
+        turnId,
+        eventSequence: currentSequence,
+        timestamp: Date.now(),
+      });
+      // Estimate tokens for AI output
+      callMonitor.tokenUsage(callId, {
+        inputTokens: 0,
+        outputTokens: Math.ceil(trimmedText.length / 4),
+        source: "estimate",
+        isEstimate: true,
+      });
+    }
+
+    // Log AI response in chronological conversation format
+    if (!liveConversationHeaderLogged) {
+      console.log("");
+      console.log("========================================");
+      console.log("LIVE CONVERSATION");
+      console.log("========================================");
+      liveConversationHeaderLogged = true;
+    }
+    console.log("");
+    console.log(`[AI - ${currentLanguage}]`);
+    // Always print transcript text for live conversation display
+    console.log(trimmedText);
     agentTranscriptBuffer = "";
     agentFlushed = true; // Mark this utterance as flushed
-    return turnId;
+    return { hadContent: true, turnId };
   }
 
   // Finalize all pending transcripts on session close
@@ -219,455 +374,457 @@ async function createGeminiLiveSession({
     agentFlushed = false;
   }
 
-  const systemInstruction =
-    buildSystemInstruction({
+  // Emit call.started monitoring event
+  if (callId && callMonitor) {
+    callMonitor.registerCall(callId, {
       customerExists,
-      firstName:
-        firstName ||
-        customerName ||
-        null,
-      previousSummary,
+      customerName,
+      firstName,
       direction,
+      model: MODEL,
+      systemInstructionChars: null, // Will be set below
+      customerContextChars: null, // Will be set below
+      estimatedInitialTokens: null, // Will be set below
     });
+  }
 
-  console.log("");
-  console.log(
-    "=================================",
-  );
-  console.log(
-    "CREATING GEMINI LIVE SESSION",
-  );
-  console.log(
-    "=================================",
-  );
-
-  console.log(
-    "Customer exists:",
+  // Build system instruction and capture its size for monitoring
+  const systemInstruction = buildSystemInstruction({
     customerExists,
-  );
+    firstName: firstName || customerName || null,
+    previousSummary,
+    direction,
+  });
 
-  console.log(
-    "Customer name:",
-    customerName ||
-      null,
-  );
+  const systemInstructionChars = systemInstruction
+    ? systemInstruction.length
+    : 0;
+  const estimatedInitialTokens = Math.ceil(systemInstructionChars / 4);
 
-  console.log(
-    "First name:",
-    firstName ||
-      null,
-  );
+  // Update the registered call with instruction details
+  if (callId && callMonitor) {
+    const existing = callMonitor.getCall(callId);
+    if (existing) {
+      // Re-register with complete info
+      callMonitor.registerCall(callId, {
+        customerExists,
+        customerName,
+        firstName,
+        direction,
+        model: MODEL,
+        systemInstructionChars,
+        customerContextChars: 0, // Updated below if customer context is available
+        estimatedInitialTokens,
+      });
+    }
+  }
 
-  console.log(
-    "Previous summary:",
-    Boolean(
-      previousSummary,
-    ),
-  );
+  console.log("Creating Gemini Live session...");
+
+  console.log("Customer exists:", customerExists);
+
+  console.log("Customer name:", customerName || null);
+
+  console.log("First name:", firstName || null);
+
+  console.log("Previous summary:", Boolean(previousSummary));
 
   try {
-    console.log(`[TIMING] gemini_session_create_start ${Date.now()}`);
+    // Session creation - timing log removed
 
-    session =
-      await ai.live.connect({
-        model:
-          MODEL,
+    session = await ai.live.connect({
+      model: MODEL,
 
-        config: {
-          responseModalities: [
-            Modality.AUDIO,
-          ],
+      config: {
+        responseModalities: [Modality.AUDIO],
 
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName:
-                  "Sadachbia",
-              },
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: voiceName,
             },
           },
+        },
 
-          systemInstruction: {
-            parts: [
-              {
-                text:
-                  systemInstruction,
-              },
-            ],
-          },inputAudioTranscription: {},
-
-          outputAudioTranscription: {},
-
-          tools: [
+        systemInstruction: {
+          parts: [
             {
-              functionDeclarations: [
-                END_CALL_TOOL,
-              ],
+              text:
+                systemInstruction +
+                (customSpeakingInstructions
+                  ? `\n\nSpeaking Style: ${speakingStyle}. ${customSpeakingInstructions}`
+                  : `\n\nSpeaking Style: ${speakingStyle}.`),
             },
           ],
         },
 
-        callbacks: {
-          onopen: () => {
+        // Configure VAD and endpointing for better turn detection
+        // This helps with detecting end of customer speech more reliably
+        // especially for repeated short words like "hello hello hello"
+        // Note: Supported in @google/genai v2.21.0+ for gemini-3.1-flash-live-preview
+        realtimeInputConfig: {
+          automaticActivityDetection: {
+            disabled: false,
+            // Lower threshold for detecting speech start
+            startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+            // Configure end of speech detection
+            endOfSpeechSensitivity: "END_SENSITIVITY_HIGH",
+            // Minimum silence duration before considering turn complete (in ms)
+            // This is approximate - actual behavior depends on model
+            prefixPaddingMs: 300,
+            silenceDurationMs: 800,
+          },
+        },
+
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+
+        tools: [
+          {
+            functionDeclarations: [END_CALL_TOOL],
+          },
+        ],
+      },
+
+      callbacks: {
+        onopen: () => {
+          if (closed) {
+            return;
+          }
+
+          opened = true;
+
+          resolveReadyOnce();
+        },
+
+        onmessage: async (message) => {
+          if (closed) {
+            return;
+          }
+
+          const functionCalls = message?.toolCall?.functionCalls || [];
+
+          if (functionCalls.length > 0 && session) {
+            const functionResponses = [];
+
+            for (const functionCall of functionCalls) {
+              if (functionCall.name !== "endCall") {
+                functionResponses.push({
+                  id: functionCall.id,
+
+                  name: functionCall.name,
+
+                  response: {
+                    result: "Unknown function.",
+                  },
+                });
+
+                continue;
+              }
+
+              const reason =
+                typeof functionCall.args?.reason === "string"
+                  ? functionCall.args.reason
+                  : "callback_requested";
+
+              if (!endCallSignaled) {
+                endCallSignaled = true;
+
+                console.log("");
+                console.log("=================================");
+
+                console.log("GEMINI END CALL REQUEST");
+
+                console.log("=================================");
+
+                console.log("Reason:", reason);
+
+                try {
+                  await onEndCall?.({
+                    reason,
+                    args: functionCall.args || {},
+                  });
+                } catch (error) {
+                  console.error("Failed to process Gemini endCall:", error);
+                }
+              }
+
+              functionResponses.push({
+                id: functionCall.id,
+
+                name: functionCall.name,
+
+                response: {
+                  result:
+                    "Call closure has been registered. Give one brief polite natural closing sentence and then stop.",
+                },
+              });
+            }
+
+            try {
+              session.sendToolResponse({
+                functionResponses,
+              });
+            } catch (error) {
+              console.error("Failed to send Gemini tool response:", error);
+
+              onError?.(error);
+            }
+          }
+
+          const serverContent = message?.serverContent;
+
+          if (!serverContent) {
+            return;
+          }
+
+          if (serverContent.interrupted === true) {
+            // Preserve agent transcript as interrupted
+            const flushResult = flushAgentTranscript("interrupted");
+            // Do NOT flush customer buffer - customer may continue speaking
+
+            responseActive = false;
+            firstAudioLogged = false;
+
+            if (flushResult.hadContent) {
+              console.log("GEMINI RESPONSE INTERRUPTED");
+            }
+
+            // Emit interruption monitoring event
+            if (callId && callMonitor) {
+              callMonitor.callInterrupted(callId, {
+                interruptedTurnId: agentTurnId || null,
+                source: "customer",
+                aiAudioStopped: true,
+                customerSpeechCaptured: false,
+                aiResumed: false,
+                timestampMs: Date.now(),
+              });
+            }
+
+            wasInterrupted = true;
+
+            onInterrupted?.();
+
+            return;
+          }
+
+          const modelParts = serverContent.modelTurn?.parts || [];
+
+          if (modelParts.length > 0 && !responseActive) {
+            responseActive = true;
+            firstAudioLogged = false;
+
+            // Emit AI response started monitoring event
+            if (callId && callMonitor) {
+              callMonitor.aiResponseStarted(callId, {
+                turnId: agentTurnId + 1,
+                timestampMs: Date.now(),
+              });
+
+              // If we were previously interrupted, mark as resumed
+              if (wasInterrupted) {
+                callMonitor.callResumed(callId, {
+                  turnId: agentTurnId + 1,
+                  timestampMs: Date.now(),
+                });
+                wasInterrupted = false;
+              }
+            }
+
+            onResponseStart?.();
+          }
+
+          for (const part of modelParts) {
             if (closed) {
               return;
             }
 
-            opened =
-              true;
-
-            console.log(
-              "=================================",
-            );
-
-            console.log(
-              "GEMINI LIVE SESSION CONNECTED",
-            );
-
-            console.log(
-              "=================================",
-            );
-
-            console.log(`[TIMING] gemini_session_ready ${Date.now()}`);
-
-            resolveReadyOnce();
-          },
-
-          onmessage:
-            async (
-              message,
-            ) => {
-              if (closed) {
-                return;
+            if (part.inlineData?.data) {
+              if (!firstAudioLogged) {
+                firstAudioLogged = true;
               }
 
-              const functionCalls =
-                message?.toolCall
-                  ?.functionCalls ||
-                [];
+              onAudio?.(part.inlineData.data);
+            }
+          }
 
-              if (
-                functionCalls.length >
-                  0 &&
-                session
-              ) {
-                const functionResponses =
-                  [];
+          if (serverContent.inputTranscription?.text) {
+            const transcription = serverContent.inputTranscription;
+            // If previous customer utterance was flushed, start fresh
+            if (customerFlushed) {
+              resetCustomerFlushed();
+            }
+            // Flush previous customer utterance if we have accumulated text and new transcription starts
+            if (customerTranscriptBuffer && transcription.text) {
+              flushCustomerTranscript("completed");
+            }
+            // Accumulate customer transcription text
+            customerTranscriptBuffer += transcription.text;
 
-                for (
-                  const functionCall of
-                    functionCalls
-                ) {
-                  if (
-                    functionCall.name !==
-                    "endCall"
-                  ) {
-                    functionResponses.push({
-                      id:
-                        functionCall.id,
+            // Check for completion boundary - flush when finished is true
+            if (transcription.finished === true) {
+              flushCustomerTranscript("completed");
+            }
+          }
 
-                      name:
-                        functionCall.name,
+          if (serverContent.outputTranscription?.text) {
+            const transcription = serverContent.outputTranscription;
 
-                      response: {
-                        result:
-                          "Unknown function.",
-                      },
-                    });
+            // If previous agent utterance was flushed, start fresh
+            if (agentFlushed) {
+              resetAgentFlushed();
+            }
+            // Accumulate agent transcription text
+            agentTranscriptBuffer += transcription.text;
 
-                    continue;
-                  }
+            // Check for completion boundary
+            if (transcription.finished === true) {
+              flushAgentTranscript("completed");
+            }
+          }
 
-                  const reason =
-                    typeof
-                      functionCall
-                        .args
-                        ?.reason ===
-                    "string"
-                      ? functionCall
-                          .args
-                          .reason
-                      : "callback_requested";
+          if (serverContent.turnComplete === true) {
+            // Do NOT flush agent buffer on turnComplete.
+            // The finished flag from outputTranscription is the authoritative completion signal.
+            // If the session terminates before finished arrives, finalizeTranscripts() will preserve remaining text as incomplete.
 
-                  if (
-                    !endCallSignaled
-                  ) {
-                    endCallSignaled =
-                      true;
+            if (responseActive) {
+              responseActive = false;
+              firstAudioLogged = false;
 
-                    console.log("");
-                    console.log(
-                      "=================================",
-                    );
+              // Emit AI response completed monitoring event
+              if (callId && callMonitor) {
+                callMonitor.aiResponseCompleted(callId, {
+                  turnId: agentTurnId,
+                  responseDurationMs: null, // Will be updated if we have start time
+                  timestampMs: Date.now(),
+                });
+              }
 
-                    console.log(
-                      "GEMINI END CALL REQUEST",
-                    );
+              onResponseComplete?.();
+            }
 
-                    console.log(
-                      "=================================",
-                    );
-
-                    console.log(
-                      "Reason:",
-                      reason,
-                    );
-
-                    try {
-                      await onEndCall?.({
-                        reason,
-
-                        args:
-                          functionCall.args ||
-                          {},
-                      });
-                    } catch (
-                      error
-                    ) {
-                      console.error(
-                        "Failed to process Gemini endCall:",
-                        error,
-                      );
-                    }
-                  }
-
-                  functionResponses.push({
-                    id:
-                      functionCall.id,
-
-                    name:
-                      functionCall.name,
-
-                    response: {
-                      result:
-                        "Call closure has been registered. Give one brief polite natural closing sentence and then stop.",
+            // Flush buffered customer audio after the initial greeting
+            // completes, even if no model parts were received. This ensures
+            // buffered audio is released even if the greeting produces no
+            // modelParts (responseActive never became true).
+            if (greetingInProgress && !closed) {
+              greetingInProgress = false;
+              while (greetingAudioBuffer.length > 0) {
+                const bufferedAudio = greetingAudioBuffer.shift();
+                try {
+                  session.sendRealtimeInput({
+                    audio: {
+                      data: bufferedAudio,
+                      mimeType: "audio/pcm;rate=16000",
                     },
                   });
-                }
-
-                try {
-                  session.sendToolResponse({
-                    functionResponses,
-                  });
-                } catch (
-                  error
-                ) {
+                } catch (error) {
                   console.error(
-                    "Failed to send Gemini tool response:",
+                    "Failed to send buffered greeting audio:",
                     error,
                   );
-
-                  onError?.(
-                    error,
-                  );
+                  break;
                 }
               }
+            }
+          }
+        },
 
-              const serverContent =
-                message?.serverContent;
+        onerror: (error) => {
+          console.error("Gemini Live error:", error);
 
-              if (
-                !serverContent
-              ) {
-                return;
-              }
+          rejectReadyOnce(error);
 
-              if (
-                serverContent.interrupted ===
-                true
-              ) {
-                // Preserve agent transcript as interrupted
-                flushAgentTranscript("interrupted");
-                // Do NOT flush customer buffer - customer may continue speaking
+          // If the session was successfully opened (ready), treat this error as terminal.
+          // The ws library does not guarantee onclose fires promptly after onerror.
+          // We must finalize transcripts and close the underlying connection to prevent zombie state.
+          if (opened && readySettled) {
+            if (!closed) {
+              closed = true;
+              opened = false;
+              responseActive = false;
+              greetingInProgress = false;
+              greetingAudioBuffer = [];
 
-                responseActive =
-                  false;
-                firstAudioLogged = false;
-
-                console.log(
-                  "GEMINI RESPONSE INTERRUPTED",
-                );
-
-                onInterrupted?.();
-
-                return;
-              }
-
-              const modelParts =
-                serverContent
-                  .modelTurn
-                  ?.parts ||
-                [];
-
-              if (
-                modelParts.length >
-                  0 &&
-                !responseActive
-              ) {
-                responseActive =
-                  true;
-                firstAudioLogged = false;
-
-                console.log(`[TIMING] gemini_response_start ${Date.now()}`);
-
-                onResponseStart?.();
-              }
-
-              for (
-                const part of
-                  modelParts
-              ) {
-                if (closed) {
-                  return;
-                }
-
-                if (
-                  part.inlineData
-                    ?.data
-                ) {
-                  if (!firstAudioLogged) {
-                    console.log(`[TIMING] gemini_first_audio ${Date.now()}`);
-                    firstAudioLogged = true;
-                  }
-
-                  onAudio?.(
-                    part
-                      .inlineData
-                      .data,
-                  );
-                }
-              }
-
-              if (
-                serverContent
-                  .inputTranscription
-                  ?.text
-              ) {
-                const transcription = serverContent.inputTranscription;
-                // If previous customer utterance was flushed, start fresh
-                if (customerFlushed) {
-                  resetCustomerFlushed();
-                }
-                // Accumulate customer transcription text
-                customerTranscriptBuffer += transcription.text;
-
-                // Check for completion boundary
-                if (transcription.finished === true) {
-                  flushCustomerTranscript("completed");
-                }
-              }
-
-              if (
-                serverContent
-                  .outputTranscription
-                  ?.text
-              ) {
-                const transcription = serverContent.outputTranscription;
-                // If previous agent utterance was flushed, start fresh
-                if (agentFlushed) {
-                  resetAgentFlushed();
-                }
-                // Accumulate agent transcription text
-                agentTranscriptBuffer += transcription.text;
-
-                // Check for completion boundary
-                if (transcription.finished === true) {
-                  flushAgentTranscript("completed");
-                }
-              }
-
-              if (
-                serverContent
-                  .turnComplete ===
-                true
-              ) {
-                console.log(`[TIMING] gemini_turn_detected ${Date.now()}`);
-
-                // Fallback: if agent buffer has content but no finished flag, preserve as incomplete
-                if (agentTranscriptBuffer && !sessionClosed) {
-                  flushAgentTranscript("incomplete");
-                }
-                // Note: Do NOT flush customer buffer on turnComplete - customer boundary is finished flag
-
-                if (
-                  responseActive
-                ) {
-                  responseActive =
-                    false;
-                  firstAudioLogged = false;
-
-                  onResponseComplete?.();
-                }
-              }
-            },
-
-          onerror:
-            (
-              error,
-            ) => {
-              console.error(
-                "Gemini Live error:",
-                error,
-              );
-
-              rejectReadyOnce(
-                error,
-              );
-
-              onError?.(
-                error,
-              );
-            },
-
-          onclose:
-            (
-              event,
-            ) => {
-              opened =
-                false;
-
-              responseActive =
-                false;
-
-              if (
-                !readySettled
-              ) {
-                rejectReadyOnce(
-                  new Error(
-                    "Gemini Live session closed before becoming ready.",
-                  ),
-                );
-              }
-
-              // Finalize any pending transcripts
+              // Finalize pending transcripts as incomplete
               finalizeTranscripts();
 
-              onClose?.(
-                event,
-              );
-            },
+              // Close the underlying Gemini WebSocket connection
+              try {
+                session?.close();
+              } catch (closeError) {
+                console.error(
+                  "Error closing Gemini session from onerror:",
+                  closeError,
+                );
+              }
+            }
+          }
+          // If not yet opened (readySettled=false), the catch block in the outer function
+          // handles cleanup. onclose will fire subsequently and call finalizeTranscripts() again (idempotent).
+
+          // Notify external callback safely - don't let callback exceptions prevent cleanup
+          try {
+            onError?.(error);
+          } catch (callbackError) {
+            console.error("Error in onError callback:", callbackError);
+          }
         },
-      });
+
+        onclose: (event) => {
+          opened = false;
+
+          responseActive = false;
+          greetingInProgress = false;
+          greetingAudioBuffer = [];
+
+          // Mark session as closed to prevent any further transcript processing
+          closed = true;
+
+          if (!readySettled) {
+            rejectReadyOnce(
+              new Error("Gemini Live session closed before becoming ready."),
+            );
+          }
+
+          // Finalize any pending transcripts
+          finalizeTranscripts();
+
+          // Emit call.completed if the session closed without normal finalization
+          if (callId && callMonitor) {
+            callMonitor.callCompleted(callId, {
+              durationMs: null,
+              customerUtteranceCount: 0,
+              aiResponseCount: 0,
+              interruptionCount: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              fastestResponse: null,
+              slowestResponse: null,
+              finalCallStatus: "disconnected",
+              transcriptPersistence: "unknown",
+              analysisStatus: "unknown",
+              error: "WebSocket disconnected",
+            });
+          }
+
+          onClose?.(event);
+        },
+      },
+    });
 
     await Promise.race([
       readyPromise,
 
-      new Promise(
-        (
-          _,
-          reject,
-        ) => {
-          setTimeout(
-            () =>
-              reject(
-                new Error(
-                  "Gemini Live connection timed out.",
-                ),
-              ),
-            15000,
-          );
-        },
-      ),
+      new Promise((_, reject) => {
+        setTimeout(
+          () => reject(new Error("Gemini Live connection timed out.")),
+          15000,
+        );
+      }),
     ]);
 
     if (closed) {
@@ -675,61 +832,49 @@ async function createGeminiLiveSession({
         session.close();
       } catch {}
 
-      throw new Error(
-        "Gemini session closed during initialization.",
-      );
+      throw new Error("Gemini session closed during initialization.");
     }
 
-    console.log(
-      "Gemini Live session ready.",
-    );
+        console.log(`[TIMING] gemini_session_ready ${Date.now()} callId=${callId} callSid=${callSid}`);
 
     return {
-      sendAudio(
-        base64Audio,
-      ) {
-        if (
-          closed ||
-          !opened ||
-          !session ||
-          !base64Audio
-        ) {
+      sendAudio(base64Audio) {
+        if (closed || !opened || !session || !base64Audio) {
+          return;
+        }
+
+        // Buffer customer audio while the initial greeting is being
+        // generated, so Gemini VAD does not interrupt the greeting.
+        if (greetingInProgress) {
+          if (greetingAudioBuffer.length >= GREETING_BUFFER_MAX) {
+            // Buffer full: refuse this chunk rather than dropping the
+            // oldest, which would corrupt utterance onset. Log once per
+            // overflow condition so diagnostics are visible but not noisy.
+            console.warn(
+              "Greeting audio buffer full; dropping incoming chunk.",
+            );
+            return;
+          }
+          greetingAudioBuffer.push(base64Audio);
           return;
         }
 
         try {
           session.sendRealtimeInput({
             audio: {
-              data:
-                base64Audio,
-
-              mimeType:
-                "audio/pcm;rate=16000",
+              data: base64Audio,
+              mimeType: "audio/pcm;rate=16000",
             },
           });
-        } catch (
-          error
-        ) {
-          console.error(
-            "Failed to send audio to Gemini:",
-            error,
-          );
+        } catch (error) {
+          console.error("Failed to send audio to Gemini:", error);
 
-          onError?.(
-            error,
-          );
+          onError?.(error);
         }
       },
 
-      sendText(
-        text,
-      ) {
-        if (
-          closed ||
-          !opened ||
-          !session ||
-          !text
-        ) {
+      sendText(text) {
+        if (closed || !opened || !session || !text) {
           return;
         }
 
@@ -737,25 +882,33 @@ async function createGeminiLiveSession({
           session.sendRealtimeInput({
             text,
           });
-        } catch (
-          error
-        ) {
-          console.error(
-            "Failed to send text to Gemini:",
-            error,
-          );
+        } catch (error) {
+          console.error("Failed to send text to Gemini:", error);
 
-          onError?.(
-            error,
-          );
+          onError?.(error);
+        }
+      },
+
+      sendClientContent(params) {
+        if (closed || !opened || !session) {
+          return;
+        }
+
+        try {
+          session.sendClientContent(params);
+
+          // Mark greeting as in progress so customer audio is buffered
+          // until the model's first response completes.
+          greetingInProgress = true;
+        } catch (error) {
+          console.error("Failed to send client content to Gemini:", error);
+
+          onError?.(error);
         }
       },
 
       isOpen() {
-        return (
-          opened &&
-          !closed
-        );
+        return opened && !closed;
       },
 
       isClosed() {
@@ -767,48 +920,32 @@ async function createGeminiLiveSession({
           return;
         }
 
-        closed =
-          true;
+        closed = true;
 
-        opened =
-          false;
+        opened = false;
 
-        responseActive =
-          false;
+        responseActive = false;
+
+        greetingInProgress = false;
+        greetingAudioBuffer = [];
 
         // Finalize any pending transcripts
         finalizeTranscripts();
 
         try {
           session?.close();
-        } catch (
-          error
-        ) {
-          console.error(
-            "Error closing Gemini session:",
-            error,
-          );
+        } catch (error) {
+          console.error("Error closing Gemini session:", error);
         }
       },
     };
-  } catch (
-    error
-  ) {
-    closed =
-      true;
-
-    opened =
-      false;
-
+  } catch (error) {
+    closed = true;
+    opened = false;
     try {
       session?.close();
     } catch {}
-
-    console.error(
-      "Failed to create Gemini Live session:",
-      error,
-    );
-
+    console.error("Failed to create Gemini Live session:", error);
     throw error;
   }
 }

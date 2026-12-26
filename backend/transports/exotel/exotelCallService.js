@@ -506,6 +506,110 @@ async function initiateExotelFlowCall({
 }
 
 // ============================================================
+// HANGUP EXOTEL CALL
+// ============================================================
+// Terminates an active Exotel call using the Calls/disconnect endpoint.
+// Exotel API: POST /v1/Accounts/{AccountSid}/Calls/{CallSid}/disconnect
+// https://exotel.com/docs/api-reference/voice/calls/disconnect-an-active-call
+async function hangupExotelCall(callSid) {
+  if (!callSid || typeof callSid !== 'string') {
+    throw new Error('Invalid Call SID for hangup');
+  }
+
+  validateExotelConfig();
+
+  const apiUrl =
+    `${EXOTEL_API_BASE_URL}/v1/Accounts/${EXOTEL_ACCOUNT_SID}/Calls/${callSid}/disconnect`;
+
+  try {
+    const response = await axios.post(
+      apiUrl,
+      null,
+      {
+        auth: {
+          username: EXOTEL_API_KEY,
+          password: EXOTEL_API_TOKEN,
+        },
+
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+
+        timeout: 15000,
+      },
+    );
+
+    // Exotel returns XML with the call status after disconnect
+    const status = extractXmlValue(response.data, 'Status');
+
+    console.log('');
+    console.log('========================================');
+    console.log('EXOTEL HANGUP REQUEST');
+    console.log('========================================');
+    console.log('Call SID:', callSid);
+    console.log('Response Status:', response.status);
+    console.log('Call Status after disconnect:', status || 'Unknown');
+    console.log('========================================');
+    console.log('');
+
+    // A successful disconnect request returns 200/201 with call status
+    // Status can be: completed, failed, busy, no-answer, etc.
+    // We treat any 2xx response as a valid hangup request sent.
+    // The call will transition to a terminal state naturally.
+    return {
+      success: true,
+      callSid,
+      status: status || 'disconnect_requested',
+      response: response.data,
+    };
+  } catch (error) {
+    const exotelError =
+      error.response?.data || error.message;
+
+    const statusCode =
+      error.response?.status || null;
+
+    // If the call is already ended, Exotel may return 404 or 400
+    // This is not a failure - the call is already in a terminal state.
+    const alreadyEnded =
+      statusCode === 404 ||
+      (statusCode === 400 &&
+        typeof exotelError === 'string' &&
+        exotelError.toLowerCase().includes('call not found'));
+
+    if (alreadyEnded) {
+      console.log('');
+      console.log('========================================');
+      console.log('EXOTEL HANGUP - CALL ALREADY ENDED');
+      console.log('========================================');
+      console.log('Call SID:', callSid);
+      console.log('Status Code:', statusCode);
+      console.log('========================================');
+      console.log('');
+
+      return {
+        success: true,
+        callSid,
+        status: 'already_ended',
+        alreadyEnded: true,
+      };
+    }
+
+    console.error('');
+    console.error('========================================');
+    console.error('EXOTEL HANGUP FAILED');
+    console.error('========================================');
+    console.error('Call SID:', callSid);
+    console.error('HTTP Status:', statusCode || 'Unknown');
+    console.error('Error:', exotelError);
+    console.error('========================================');
+    console.error('');
+
+    throw error;
+  }
+}
+
+// ============================================================
 // EXPORTS
 // ============================================================
 
@@ -513,6 +617,7 @@ module.exports = {
   initiateExotelFlowCall,
   normalizePhoneNumber,
   getPublicStreamUrl,
+  hangupExotelCall,
 
   // Keep these exports because other modules already
   // use the call context helpers from this service.

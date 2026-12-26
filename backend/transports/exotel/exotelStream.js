@@ -31,6 +31,10 @@ const {
 } = require("../../services/call/callContext");
 
 const {
+  callMonitor,
+} = require("../../services/call/monitor");
+
+const {
   buildNoResponseReminderPrompt,
 } = require("../../services/gemini/geminiPrompts");
 
@@ -40,6 +44,99 @@ const VALID_CLOSURE_OUTCOMES = [
   "not_interested",
   "call_completed",
 ];
+
+// ============================================================
+// EXOTEL INPUT ENCODING RESOLUTION
+// ============================================================
+// Resolves the actual audio codec from Exotel media_format metadata.
+// Exotel's media_format.encoding is the TRANSPORT encoding (e.g., "base64"),
+// NOT the audio codec. The actual audio codec must be resolved from explicit
+// codec fields in media_format or from EXOTEL_INPUT_ENCODING environment variable.
+// Sample rate is logged for diagnostics but does NOT determine the codec.
+// Returns one of: "pcm16", "mulaw", "alaw", or null if indeterminate.
+function resolveInputEncoding(mediaFormat) {
+  if (!mediaFormat) {
+    return null;
+  }
+
+  // 1. Check explicit codec fields in media_format (Exotel-specific fields)
+  // Common Exotel media_format fields that might contain the actual codec:
+  // - codec, codec_name, audio_codec, audio_format, format
+  const codecFields = [
+    'codec',
+    'codec_name',
+    'audio_codec',
+    'audio_format',
+    'format',
+    'audio_type',
+  ];
+
+  for (const field of codecFields) {
+    const value = mediaFormat[field];
+    if (value) {
+      const normalized = normalizeCodec(value);
+      if (normalized) {
+        console.log(
+          `[AUDIO CODEC] Resolved input encoding from media_format.${field}:`,
+          normalized,
+        );
+        return normalized;
+      }
+    }
+  }
+
+  // 2. Check if encoding field contains actual codec (not transport encoding)
+  // Some Exotel configurations might put the actual codec in encoding field
+  if (mediaFormat.encoding) {
+    const normalized = normalizeCodec(mediaFormat.encoding);
+    if (normalized && normalized !== 'base64') {
+      console.log(
+        `[AUDIO CODEC] Resolved input encoding from media_format.encoding:`,
+        normalized,
+      );
+      return normalized;
+    }
+    if (mediaFormat.encoding.toLowerCase() === 'base64') {
+      console.log(
+        `[AUDIO CODEC] media_format.encoding is "base64" (transport encoding), not audio codec`,
+      );
+    }
+  }
+
+  // 3. No explicit codec in metadata — check EXOTEL_INPUT_ENCODING env var
+  // This is handled by setInputEncoding() which checks EXPLICIT_INPUT_ENCODING
+  // before calling resolveInputEncoding. If we reach here, no explicit codec
+  // was found in metadata.
+
+  // No reliable codec could be determined from metadata
+  console.log(
+    `[AUDIO CODEC] WARNING: Could not determine audio codec from media_format. ` +
+    `Set EXOTEL_INPUT_ENCODING=pcm16|mulaw|alaw to configure explicitly.`
+  );
+  return null;
+}
+
+// Normalize codec string from Exotel media_format metadata.
+function normalizeCodec(encoding) {
+  if (!encoding) {
+    return null;
+  }
+  const e = String(encoding).toLowerCase().replace(/[_-]/g, '');
+  if (e === 'mulaw' || e === 'g711mulaw' || e === 'g711ulaw' || e === 'ulaw') {
+    return 'mulaw';
+  }
+  if (e === 'alaw' || e === 'g711alaw') {
+    return 'alaw';
+  }
+  if (e === 'pcm16' || e === 'linear16' || e === 'l16') {
+    return 'pcm16';
+  }
+  // base64 is transport encoding, not audio codec
+  if (e === 'base64') {
+    return null;
+  }
+  return null;
+}
 
 // Handles one Exotel WebSocket connection.
 async function handleExotelConnection(
@@ -99,6 +196,14 @@ async function handleExotelConnection(
     totalQueuedBytes: 0,
     audioChunksSent: 0,
 
+    // Aggregated audio diagnostics (replaces per-chunk logging).
+    audioDiagnostics: {
+      chunksReceived: 0,
+      bytesReceived: 0,
+      chunksForwarded: 0,
+      lastLogTime: 0,
+    },
+
     aiCurrentlySpeaking: false,
 
     geminiAudioEnabled: true,
@@ -112,6 +217,8 @@ async function handleExotelConnection(
     playbackChunkDurationMs: 100,
 
     geminiToExotelResampler: null,
+
+    inputAudioProcessor: null,
 
     pendingCustomerAudio: [],
 
@@ -135,6 +242,17 @@ async function handleExotelConnection(
 
     responseGeneration: 0,
 
+    callStartedAt: Date.now(),
+
+    customerUtterances: 0,
+    aiResponses: 0,
+    interruptions: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    fastestResponse: null,
+    slowestResponse: null,
+
     callStartedAt:
       Date.now(),
 
@@ -145,6 +263,18 @@ async function handleExotelConnection(
       null,
 
     firstExotelAudioAt:
+      null,
+
+    firstAudioQueuedForExotel:
+      null,
+
+    firstAudioSendInvoked:
+      null,
+
+    exotelWebsocketConnectedAt:
+      null,
+
+    exotelStartReceivedAt:
       null,
 
     lastCustomerAudioChunkAt:
@@ -194,6 +324,11 @@ async function handleExotelConnection(
 
     INTENTIONAL_CLOSURE_FALLBACK_MS:
       7000,
+
+    // Greeting protection - prevents false interruptions during initial AI greeting
+    greetingProtectionActive: false,
+    greetingProtectionTimeout: null,
+    GREETING_PROTECTION_DURATION_MS: 3000, // 3 seconds protection after greeting starts
   };
 
   state.callContext =
@@ -275,6 +410,7 @@ async function handleExotelConnection(
       "=================================",
     );
 
+    cleanupGreetingProtection();
     stopNoResponseMonitoring();
 
     state.geminiAudioEnabled =
@@ -286,6 +422,9 @@ async function handleExotelConnection(
       state.voiceAgent.close();
       state.voiceAgent = null;
     }
+
+    state.voiceAgentPromise = null;
+    state.voiceAgentFailed = false;
 
     try {
       if (
@@ -307,7 +446,16 @@ async function handleExotelConnection(
 
     await callManager.finalizeCurrentCall(
       "customer_no_response",
-    );
+    ).catch((finalizeError) => {
+      console.error(
+        "Failed to finalize call after no-response timeout:",
+        finalizeError,
+        "callSid:",
+        state.callSid,
+        "internalCallId:",
+        state.internalCallId,
+      );
+    });
   }
 
   function sendNoResponseReminder() {
@@ -429,6 +577,37 @@ async function handleExotelConnection(
       );
   }
 
+  function activateGreetingProtection() {
+    if (state.greetingProtectionActive) {
+      return;
+    }
+
+    state.greetingProtectionActive = true;
+
+    if (state.greetingProtectionTimeout) {
+      clearTimeout(state.greetingProtectionTimeout);
+    }
+
+    state.greetingProtectionTimeout = setTimeout(() => {
+      state.greetingProtectionActive = false;
+      state.greetingProtectionTimeout = null;
+      console.log("[GREETING PROTECTION] Protection period ended");
+    }, state.GREETING_PROTECTION_DURATION_MS);
+
+    console.log(
+      `[GREETING PROTECTION] Activated for ${state.GREETING_PROTECTION_DURATION_MS}ms`,
+    );
+  }
+
+  // Clean up greeting protection timer to prevent state modification after call termination
+  function cleanupGreetingProtection() {
+    if (state.greetingProtectionTimeout) {
+      clearTimeout(state.greetingProtectionTimeout);
+      state.greetingProtectionTimeout = null;
+    }
+    state.greetingProtectionActive = false;
+  }
+
   function startNoResponseMonitoring() {
     if (
       state.callFinalized ||
@@ -458,10 +637,6 @@ async function handleExotelConnection(
 
     const sequenceId =
       state.noResponseSequenceId;
-
-    console.log(
-      "No-response monitoring started.",
-    );
 
     scheduleNoResponseCheck(
       sequenceId,
@@ -578,6 +753,7 @@ async function handleExotelConnection(
     state.intentionalClosureDisconnecting =
       true;
 
+    cleanupGreetingProtection();
     clearIntentionalClosureTimer();
 
     stopNoResponseMonitoring();
@@ -600,6 +776,9 @@ async function handleExotelConnection(
       state.voiceAgent.close();
       state.voiceAgent = null;
     }
+
+    state.voiceAgentPromise = null;
+    state.voiceAgentFailed = false;
 
     audio.clearLocalAudio();
 
@@ -624,7 +803,16 @@ async function handleExotelConnection(
     await callManager.finalizeCurrentCall(
       state.callOutcome ||
         "normal",
-    );
+    ).catch((finalizeError) => {
+      console.error(
+        "Failed to finalize call after closure request:",
+        finalizeError,
+        "callSid:",
+        state.callSid,
+        "internalCallId:",
+        state.internalCallId,
+      );
+    });
   }
 
   function handleResponseComplete() {
@@ -698,6 +886,8 @@ async function handleExotelConnection(
 
       onCallClosureRequested:
         handleCallClosureRequested,
+      
+      activateGreetingProtection,
     });
 
   ws.on(
@@ -729,6 +919,7 @@ async function handleExotelConnection(
 
           console.log(`[TIMING] exotel_ws_connected ${Date.now()} callSid=${state.callSid}`);
 
+          state.exotelWebsocketConnectedAt = state.exotelWebsocketConnectedAt || Date.now();
           client.setStreamSid(
             data.stream_sid ||
               data.streamSid ||
@@ -738,9 +929,9 @@ async function handleExotelConnection(
 
           return;
         }
-
         if (
-          eventType === "start"
+          eventType ===
+          "start"
         ) {
           const startTime =
             Date.now();
@@ -758,6 +949,8 @@ async function handleExotelConnection(
 
           console.log(`[TIMING] exotel_start_event ${Date.now()} callSid=${state.callSid}`);
 
+          state.exotelStartReceivedAt = state.exotelStartReceivedAt || Date.now();
+
           client.setStreamSid(
             data.stream_sid ||
               data.streamSid ||
@@ -771,35 +964,87 @@ async function handleExotelConnection(
             audio.configureExotelMediaFormat(
               data.start.media_format,
             );
+
+            // Set up input audio processing for Gemini compatibility.
+            // Exotel media_format.encoding is the TRANSPORT encoding (e.g., "base64"),
+            // NOT the audio codec. We must resolve the actual audio codec.
+            const resolvedInputEncoding = resolveInputEncoding(
+              data.start.media_format,
+            );
+            audio.setInputEncoding(resolvedInputEncoding);
+
+            state.inputAudioProcessor =
+              audio.createInputAudioProcessor(
+                state.exotelSampleRate,
+                16000,
+              );
+
+            // Log incoming audio format only when encoding is explicitly configured
+            if (state.inputEncoding) {
+              console.log(
+                "Incoming audio encoding:",
+                state.inputEncoding,
+              );
+              console.log(
+                "Incoming audio sample rate:",
+                state.exotelSampleRate,
+                "Hz",
+              );
+              console.log(
+                "Output PCM sample rate:",
+                16000,
+                "Hz",
+              );
+              console.log(
+                "Input audio resampling:",
+                state.exotelSampleRate !== 16000
+                  ? "enabled"
+                  : "disabled (already 16kHz)",
+              );
+            }
+
+            // Log raw media_format for diagnostics when encoding is unknown
+            if (
+              !state.inputEncoding &&
+              data.start?.media_format
+            ) {
+              console.log(
+                "[AUDIO FORMAT DIAGNOSTICS]",
+                "raw media_format:",
+                JSON.stringify(data.start.media_format),
+              );
+              console.log(
+                "[AUDIO FORMAT DIAGNOSTICS]",
+                "WARNING: audio codec not confirmed. Exotel media_format.encoding "
+                + 'is "' + (data.start.media_format.encoding || 'missing') + '" '
+                + '(transport encoding, not audio codec). '
+                + "Set EXOTEL_INPUT_ENCODING=pcm16|mulaw|alaw to configure explicitly.",
+              );
+            }
           }
 
           await callManager.hydrateCallContext(
             data,
           );
 
-          console.log(
-            "Context ready after:",
-            Date.now() -
-              startTime,
-            "ms",
-          );
+          console.log("Call SID:", state.callSid);
+          console.log("Internal Call ID:", state.internalCallId);
+          console.log("Customer context:", Boolean(state.callContext));
 
-          console.log(
-            "Call SID:",
-            state.callSid,
-          );
-
-          console.log(
-            "Internal Call ID:",
-            state.internalCallId,
-          );
-
-          console.log(
-            "Customer context:",
-            Boolean(
-              state.callContext,
-            ),
-          );
+          // Register call with monitoring service
+          if (
+            state.callSid &&
+            callMonitor
+          ) {
+            callMonitor.registerCall(state.callSid, {
+              callType: "outbound",
+              direction: "inbound",
+              source: "exotel",
+              phoneNumber: state.callContext?.phoneNumber || null,
+              customerId: state.callContext?.customerId || null,
+              customerName: state.callContext?.customerName || null,
+            });
+          }
 
           if (
             state.internalCallId ||
@@ -914,6 +1159,76 @@ async function handleExotelConnection(
               rms,
             );
 
+            // Process incoming audio through the input processor:
+            // decode Exotel encoding to PCM16 and resample to 16kHz if needed.
+            let geminiAudio = customerAudio;
+
+            if (
+              state.inputAudioProcessor &&
+              !state.callFinalized &&
+              !state.callClosureRequested
+            ) {
+              const decodedSize = Buffer.from(
+                customerAudio,
+                "base64",
+              ).length;
+
+              const processedAudio =
+                state.inputAudioProcessor.process(
+                  customerAudio,
+                );
+
+              if (processedAudio) {
+                geminiAudio = processedAudio;
+
+                const outputSize = Buffer.from(
+                  processedAudio,
+                  "base64",
+                ).length;
+
+                // Track aggregated diagnostics instead of per-chunk logging.
+                state.audioDiagnostics.chunksReceived += 1;
+                state.audioDiagnostics.bytesReceived += decodedSize;
+                state.audioDiagnostics.chunksForwarded += 1;
+
+                const now = Date.now();
+                const DEBUG_AUDIO =
+                  process.env.DEBUG_AUDIO === "true";
+
+              if (
+                DEBUG_AUDIO
+              ) {
+                const diags = state.audioDiagnostics;
+                console.log(
+                  "[AUDIO DIAGNOSTICS]",
+                  "chunksReceived=",
+                  diags.chunksReceived,
+                  "bytesReceived=",
+                  diags.bytesReceived,
+                  "chunksForwarded=",
+                  diags.chunksForwarded,
+                  "sampleRate=",
+                  state.exotelSampleRate,
+                  "encoding=",
+                  state.inputEncoding || "unknown",
+                );
+
+                // Reset counters for next 5-second window.
+                diags.chunksReceived = 0;
+                diags.bytesReceived = 0;
+                diags.chunksForwarded = 0;
+                diags.lastLogTime = now;
+              }
+
+                state.audioChunksSent++;
+              } else {
+                console.error(
+                  "Failed to process incoming audio chunk; skipping.",
+                );
+                return;
+              }
+            }
+
             if (
               state.callFinalized ||
               state.callClosureRequested
@@ -931,13 +1246,13 @@ async function handleExotelConnection(
               !state.callFinalized
             ) {
               agent.sendAudio(
-                customerAudio,
+                geminiAudio,
               );
             } else if (
               !state.callFinalized
             ) {
               state.pendingCustomerAudio.push(
-                customerAudio,
+                geminiAudio,
               );
             }
 
@@ -1031,6 +1346,9 @@ async function handleExotelConnection(
             state.voiceAgent = null;
           }
 
+          state.voiceAgentPromise = null;
+          state.voiceAgentFailed = false;
+
           await callManager.finalizeCurrentCall(
             state.callOutcome ||
               (
@@ -1039,7 +1357,16 @@ async function handleExotelConnection(
                   ? "customer_no_response"
                   : "stop"
               ),
-          );
+          ).catch((finalizeError) => {
+            console.error(
+              "Failed to finalize call after stop event:",
+              finalizeError,
+              "callSid:",
+              state.callSid,
+              "internalCallId:",
+              state.internalCallId,
+            );
+          });
 
           return;
         }
@@ -1064,6 +1391,7 @@ async function handleExotelConnection(
 
       audio.clearLocalAudio();
 
+      cleanupGreetingProtection();
       clearNoResponseTimer();
       clearIntentionalClosureTimer();
 
@@ -1080,10 +1408,22 @@ async function handleExotelConnection(
         state.voiceAgent = null;
       }
 
+      state.voiceAgentPromise = null;
+      state.voiceAgentFailed = false;
+
       await callManager.finalizeCurrentCall(
         state.callOutcome ||
           "close",
-      );
+      ).catch((finalizeError) => {
+        console.error(
+          "Failed to finalize call after WebSocket close:",
+          finalizeError,
+          "callSid:",
+          state.callSid,
+          "internalCallId:",
+          state.internalCallId,
+        );
+      });
     },
   );
 
@@ -1100,6 +1440,7 @@ async function handleExotelConnection(
 
       audio.clearLocalAudio();
 
+      cleanupGreetingProtection();
       stopNoResponseMonitoring();
 
       clearIntentionalClosureTimer();
@@ -1108,6 +1449,9 @@ async function handleExotelConnection(
         state.voiceAgent.close();
         state.voiceAgent = null;
       }
+
+      state.voiceAgentPromise = null;
+      state.voiceAgentFailed = false;
 
       callManager
         .finalizeCurrentCall(
@@ -1118,6 +1462,10 @@ async function handleExotelConnection(
             console.error(
               "Failed to finalize errored call:",
               finalizeError,
+              "callSid:",
+              state.callSid,
+              "internalCallId:",
+              state.internalCallId,
             );
           },
         );

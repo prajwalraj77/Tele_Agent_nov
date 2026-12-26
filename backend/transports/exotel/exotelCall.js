@@ -30,6 +30,8 @@ const {
   clearTranscript,
 } = require("../../services/call/callTranscript");
 
+const { callMonitor } = require("../../services/call/monitor");
+
 const { getExotelCallSid, getExotelPhoneNumber } = require("./exotelClient");
 
 const VALID_OUTCOMES = [
@@ -49,6 +51,7 @@ function createExotelCallManager({
   onCustomerActivity,
   onResponseComplete,
   onCallClosureRequested,
+  activateGreetingProtection,
 }) {
   // Gets the temporary call context.
   function ensureCallContext(data = null) {
@@ -79,7 +82,9 @@ function createExotelCallManager({
       return state.callContextPromise;
     }
 
-    console.log(`[TIMING] hydrate_call_context_start ${Date.now()} callSid=${state.callSid}`);
+    console.log(
+      `[TIMING] hydrate_call_context_start ${Date.now()} callSid=${state.callSid}`,
+    );
 
     state.callContextPromise = (async () => {
       try {
@@ -112,7 +117,9 @@ function createExotelCallManager({
 
             phoneNumber: customerContext.phoneNumber || phoneNumber || null,
 
-           direction: "inbound",
+            direction: "inbound",
+
+            source: "inbound",
 
             status: "answered",
 
@@ -172,7 +179,9 @@ function createExotelCallManager({
 
         console.log("Call context hydrated from Exotel event:", state.callSid);
 
-        console.log(`[TIMING] hydrate_call_context_end ${Date.now()} callSid=${state.callSid}`);
+        console.log(
+          `[TIMING] hydrate_call_context_end ${Date.now()} callSid=${state.callSid}`,
+        );
 
         return state.callContext;
       } finally {
@@ -189,6 +198,11 @@ function createExotelCallManager({
       return null;
     }
 
+    // If initialization already failed, do not retry on every audio chunk.
+    if (state.voiceAgentFailed) {
+      return null;
+    }
+
     if (state.voiceAgent) {
       return state.voiceAgent;
     }
@@ -199,7 +213,21 @@ function createExotelCallManager({
 
     state.voiceAgentPromise = (async () => {
       try {
-        await hydrateCallContext(data);
+        // Start hydrating call context in parallel - don't block on it
+        const hydrationPromise = hydrateCallContext(data);
+
+        // We can start creating the voice agent once we have minimal context
+        // Wait for minimal context (callSid) but don't block on full hydration
+        try {
+          await Promise.race([
+            hydrationPromise,
+            new Promise((resolve) => setTimeout(resolve, 100)), // Brief wait for minimal context
+          ]);
+        } catch (raceError) {
+          // If hydrationPromise rejects, raceError is the rejection reason
+          console.error("Hydration failed during race:", raceError);
+          throw raceError;
+        }
 
         if (
           state.callFinalized ||
@@ -210,9 +238,23 @@ function createExotelCallManager({
         }
 
         if (!state.callSid || !state.callContext) {
-          console.log("Voice Agent creation delayed: call context not ready.");
+          // Wait a bit more for context if needed
+          try {
+            await hydrationPromise;
+          } catch (hydrationError) {
+            console.error(
+              "Hydration failed during extended wait:",
+              hydrationError,
+            );
+            throw hydrationError;
+          }
 
-          return null;
+          if (!state.callSid || !state.callContext) {
+            console.log(
+              "Voice Agent creation delayed: call context not ready.",
+            );
+            return null;
+          }
         }
 
         console.log("");
@@ -228,11 +270,14 @@ function createExotelCallManager({
 
         console.log("Customer name:", state.callContext.customerName);
 
-        console.log(`[TIMING] create_voice_agent_start ${Date.now()} callSid=${state.callSid}`);
+        console.log(
+          `[TIMING] create_voice_agent_start ${Date.now()} callSid=${state.callSid}`,
+        );
 
         const agent = await createVoiceAgent({
+          callId: state.callContext.callId,
+          callSid: state.callSid,
           customerExists: Boolean(state.callContext.customerExists),
-
           customerName: state.callContext.customerName || null,
 
           firstName: state.callContext.firstName || null,
@@ -254,13 +299,29 @@ function createExotelCallManager({
               state.firstGeminiAudioAt = Date.now();
 
               console.log(
-                "First Gemini audio after:",
-                state.firstGeminiAudioAt - state.callStartedAt,
-                "ms",
+                `First Gemini audio after:`,
+                state.firstGeminiAudioAt - state.exotelStartReceivedAt,
+                `ms callSid=${state.callSid}`,
               );
+
+              // Activate greeting protection when first AI audio is generated
+              activateGreetingProtection();
             }
 
             audio.queueAudioForExotel(audioData, state.responseGeneration);
+
+            if (
+              state.firstGeminiAudioAt !== null &&
+              !state.firstAudioQueuedForExotel
+            ) {
+              state.firstAudioQueuedForExotel = Date.now();
+
+              console.log(
+                `First AI audio queued for Exotel after:`,
+                state.firstAudioQueuedForExotel - state.exotelStartReceivedAt,
+                `ms callSid=${state.callSid}`,
+              );
+            }
           },
 
           onTranscript: (transcript) => {
@@ -274,15 +335,25 @@ function createExotelCallManager({
               onCustomerActivity?.();
             }
 
-            if (transcript?.text) {
-              const label = transcript.type === "user" ? "CUSTOMER" : "AGENT";
-              console.log(`[VOICE] ${label}: ${transcript.text}`);
+            // Only log completed, interrupted, or incomplete transcripts (not interim)
+            if (transcript?.text && transcript.status !== "interim") {
+              // Transcript is logged by geminiLive.js with proper formatting
+              // console.log(`[${elapsed}] ${label} ${status}: ${transcript.text}`);
             }
           },
 
           onInterrupted: () => {
             if (state.callFinalized) {
               return;
+            }
+
+            // Ignore LOCAL interruptions during greeting protection period (startup noise protection).
+            // Genuine server-side interruptions (Gemini serverContent.interrupted) are still processed.
+            // The onInterrupted callback is only invoked by the voice agent for genuine server-side interruptions.
+            if (state.greetingProtectionActive) {
+              console.log(
+                "[INTERRUPTION] Genuine server-side interruption during greeting protection - processing",
+              );
             }
 
             state.audioGeneration++;
@@ -384,7 +455,9 @@ function createExotelCallManager({
 
         state.voiceAgent = agent;
 
-        console.log(`[TIMING] create_voice_agent_end ${Date.now()} callSid=${state.callSid}`);
+        console.log(
+          `[TIMING] create_voice_agent_end ${Date.now()} callSid=${state.callSid}`,
+        );
 
         console.log("=================================");
 
@@ -392,10 +465,13 @@ function createExotelCallManager({
 
         console.log("=================================");
 
+        // Ensure hydration completes (for consistency)
+        await hydrationPromise;
+
         while (state.pendingCustomerAudio.length > 0 && !state.callFinalized) {
           const pendingAudio = state.pendingCustomerAudio.shift();
 
-          if (pendingAudio) {
+          if (pendingAudio && state.voiceAgent) {
             state.voiceAgent.sendAudio(pendingAudio);
           }
         }
@@ -405,6 +481,7 @@ function createExotelCallManager({
         console.error("Failed to create Voice Agent:", error);
 
         state.voiceAgent = null;
+        state.voiceAgentFailed = true;
 
         throw error;
       } finally {
@@ -415,55 +492,152 @@ function createExotelCallManager({
     return state.voiceAgentPromise;
   }
 
+  // Module-level variables for finalization concurrency control
+  let finalizationPromise = null;
+  let finalizationResult = null;
+
   // Finalizes the current call.
   async function finalizeCurrentCall(reason) {
-    if (state.callFinalized || state.finalizingCall) {
-      return;
+    // A successful finalization is permanent.
+    if (state.callFinalized) {
+      return finalizationResult;
+    }
+
+    // Concurrent callers share the same in-progress operation.
+    if (finalizationPromise) {
+      return finalizationPromise;
     }
 
     state.finalizingCall = true;
-    state.callFinalized = true;
 
-    state.geminiAudioEnabled = false;
+    // Close the voice agent before call finalization so that any buffered
+    // greeting audio cannot be flushed into Gemini after the call ends.
+    if (state.voiceAgent) {
+      state.voiceAgent.close();
+      state.voiceAgent = null;
+    }
+
+    // Defer execution so the shared promise is assigned before
+    // the finalization work begins.
+    finalizationPromise = Promise.resolve().then(async () => {
+      try {
+        await hydrateCallContext();
+
+        if (!state.internalCallId && !state.callSid) {
+          throw new Error("Cannot finalize call: missing call identifiers");
+        }
+
+        const result = await finalizeCall({
+          callId: state.internalCallId,
+          externalCallSid: state.callSid,
+          phoneNumber: state.callContext?.phoneNumber || null,
+          conversation: state.conversation,
+          reason: reason || "stop",
+          callOutcome: state.callOutcome || "normal",
+        });
+
+        // Mark finalized only after finalizeCall succeeds.
+        // Explicitly reject null/undefined results - they indicate failure.
+        if (result === null || result === undefined) {
+          throw new Error(
+            "Call finalization failed: finalizeCall returned null/undefined",
+          );
+        }
+        finalizationResult = result;
+        state.callFinalized = true;
+
+        // Emit call.completed monitoring event
+        if (callMonitor && state.callSid) {
+          callMonitor.callCompleted(state.callSid, {
+            durationMs: state.callStartedAt
+              ? Date.now() - state.callStartedAt
+              : null,
+            customerUtteranceCount: state.customerUtterances || 0,
+            aiResponseCount: state.aiResponses || 0,
+            interruptionCount: state.interruptions || 0,
+            inputTokens: state.inputTokens || 0,
+            outputTokens: state.outputTokens || 0,
+            totalTokens: state.totalTokens || 0,
+            fastestResponse: state.fastestResponse || null,
+            slowestResponse: state.slowestResponse || null,
+            finalCallStatus: state.callOutcome || "completed",
+            transcriptPersistence: "completed",
+            analysisStatus: "completed",
+          });
+        }
+
+        // Successful-persistence cleanup only.
+        // Each cleanup operation protected independently so one failure
+        // does not prevent the others from executing.
+        try {
+          clearTranscript(state.conversation);
+        } catch (cleanupError) {
+          console.error(
+            "Failed to clear transcript after successful finalization:",
+            cleanupError,
+          );
+        }
+
+        try {
+          audio.clearLocalAudio();
+        } catch (cleanupError) {
+          console.error(
+            "Failed to clear local audio after successful finalization:",
+            cleanupError,
+          );
+        }
+
+        try {
+          if (state.callSid) {
+            removeCallContext(state.callSid);
+          }
+        } catch (cleanupError) {
+          console.error(
+            "Failed to remove call context after successful finalization:",
+            cleanupError,
+          );
+        }
+
+        return finalizationResult;
+      } catch (error) {
+        // On failure, reset to allow retry.
+        state.callFinalized = false;
+        finalizationResult = null;
+
+        // Emit call.completed with failed status
+        if (callMonitor && state.callSid) {
+          callMonitor.callCompleted(state.callSid, {
+            durationMs: state.callStartedAt
+              ? Date.now() - state.callStartedAt
+              : null,
+            customerUtteranceCount: state.customerUtterances || 0,
+            aiResponseCount: state.aiResponses || 0,
+            interruptionCount: state.interruptions || 0,
+            inputTokens: state.inputTokens || 0,
+            outputTokens: state.outputTokens || 0,
+            totalTokens: state.totalTokens || 0,
+            fastestResponse: state.fastestResponse || null,
+            slowestResponse: state.slowestResponse || null,
+            finalCallStatus: "failed",
+            transcriptPersistence: "unknown",
+            analysisStatus: "failed",
+            error: error.message,
+          });
+        }
+
+        throw error;
+      } finally {
+        state.finalizingCall = false;
+      }
+    });
 
     try {
-      await hydrateCallContext();
-
-      if (!state.internalCallId && !state.callSid) {
-        console.log("Cannot finalize call: missing Call ID.");
-
-        return;
-      }
-
-      await finalizeCall({
-        callId: state.internalCallId,
-
-        externalCallSid: state.callSid,
-
-        phoneNumber: state.callContext?.phoneNumber || null,
-
-        conversation: state.conversation,
-
-        reason: reason || "stop",
-
-        callOutcome:
-          state.callOutcome ||
-          (reason === "customer_no_response" ? "no_response" : "normal"),
-      });
-    } catch (error) {
-      console.error("Failed to finalize call:", error);
+      return await finalizationPromise;
     } finally {
-      state.finalizingCall = false;
-
-      clearTranscript(state.conversation);
-
-      audio.clearLocalAudio();
-
-      if (state.callSid) {
-        removeCallContext(state.callSid);
-      }
+      // Clear the shared promise after it settles.
+      finalizationPromise = null;
     }
-  }
+  } // Closes finalizeCurrentCall()
 
   return {
     ensureCallContext,
@@ -471,7 +645,7 @@ function createExotelCallManager({
     ensureVoiceAgent,
     finalizeCurrentCall,
   };
-}
+} // Closes createExotelCallManager()
 
 module.exports = {
   createExotelCallManager,

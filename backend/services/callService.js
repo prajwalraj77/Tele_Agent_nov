@@ -55,14 +55,19 @@ async function createCall({
 async function updateCall(
   callId,
   updates,
+  session = null
 ) {
+  const options = {
+    returnDocument: 'after',
+    runValidators: true,
+  };
+  if (session) {
+    options.session = session;
+  }
   return await Call.findOneAndUpdate(
     { callId },
     { $set: updates },
-    {
-      returnDocument: 'after',
-      runValidators: true,
-    },
+    options,
   );
 }
 
@@ -90,14 +95,19 @@ async function getCallByExternalSid(
 async function updateCallByExternalSid(
   externalCallSid,
   updates,
+  session = null
 ) {
+  const options = {
+    returnDocument: 'after',
+    runValidators: true,
+  };
+  if (session) {
+    options.session = session;
+  }
   return await Call.findOneAndUpdate(
     { externalCallSid },
     { $set: updates },
-    {
-      returnDocument: 'after',
-      runValidators: true,
-    },
+    options,
   );
 }
 
@@ -108,6 +118,34 @@ async function listRecentCalls(
   return await Call.find({})
     .sort({ createdAt: -1 })
     .limit(limit);
+}
+
+// Lists calls with server-side pagination.
+// Returns { calls, total, page, limit, totalPages }.
+// Preserves backward compatibility: listRecentCalls(limit) still works.
+async function listCallsPaginated({
+  limit = 50,
+  page = 1,
+} = {}) {
+  const safeLimit = Math.min(Math.max(1, Number(limit) || 50), 200);
+  const safePage = Math.max(1, Number(page) || 1);
+  const skip = (safePage - 1) * safeLimit;
+
+  const [calls, total] = await Promise.all([
+    Call.find({})
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(safeLimit),
+    Call.countDocuments({}),
+  ]);
+
+  return {
+    calls,
+    total,
+    page: safePage,
+    limit: safeLimit,
+    totalPages: Math.ceil(total / safeLimit),
+  };
 }
 
 // Lists callbacks that have an exact scheduled time.
@@ -158,6 +196,7 @@ module.exports = {
   getCallById,
   getCallByExternalSid,
   listRecentCalls,
+  listCallsPaginated,
   listPendingFollowUps,
   getCallsByCustomerId,
   getCallsByBulkId,

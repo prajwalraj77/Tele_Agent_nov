@@ -5,6 +5,7 @@ const express = require("express");
 // Gets calls, pending follow-ups, and starts a new call.
 const {
   getCalls,
+  getDashboardStats,
   getPendingFollowUps,
   initiateCall,
   initiateBulkCall,
@@ -21,6 +22,9 @@ const router = express.Router();
 
 // Gets recent calls.
 router.get("/", getCalls);
+
+// Gets dashboard statistics.
+router.get("/stats", getDashboardStats);
 
 // Gets pending follow-ups.
 router.get("/follow-ups", getPendingFollowUps);

@@ -1,17 +1,10 @@
 // ============================================================
 // BULK CALL SERVICE (call folder)
 // ============================================================
-// In-memory store for currently running campaign processors.
 // Re-exports campaign CRUD from the main bulkCall service.
+// The activeBulkProcessors Map is defined in bulkCallProcessor.js
+// and accessed via its exported functions (pauseBulkCall, etc.).
 // ============================================================
-
-// In-memory store for currently running campaign processors.
-//
-// This is acceptable for the current single-server MVP.
-// Later, move campaign locks/state to Redis or a queue such
-// as BullMQ when running multiple backend instances.
-const activeBulkProcessors =
-  new Map();
 
 // Re-export campaign CRUD from the main bulkCall service
 const {
@@ -21,6 +14,7 @@ const {
   listBulkCalls,
   updateBulkCallProgress,
   updateNumberStatus,
+  updateBulkCallProgressIfRunning,
 } = require("../bulkCall/bulkCallService");
 
 module.exports =
@@ -31,5 +25,5 @@ module.exports =
     listBulkCalls,
     updateBulkCallProgress,
     updateNumberStatus,
-    activeBulkProcessors,
+    updateBulkCallProgressIfRunning,
   };

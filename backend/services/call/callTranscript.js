@@ -57,17 +57,10 @@ function addTranscript(conversation, transcript) {
     entry.incomplete = true;
   }
 
-  // Merge logic: if last entry is same speaker and not final, replace it
-  const lastIdx = conversation.length - 1;
-  if (
-    lastIdx >= 0 &&
-    conversation[lastIdx].type === entry.type &&
-    !conversation[lastIdx].status
-  ) {
-    conversation[lastIdx] = entry;
-  } else {
-    conversation.push(entry);
-  }
+  // Always append - merge logic removed as dead code.
+  // All production transcripts from geminiLive.js include a status field,
+  // so the previous merge condition (!conversation[lastIdx].status) was never met.
+  conversation.push(entry);
 }
 
 // Clears the temporary transcript when the call is finished.

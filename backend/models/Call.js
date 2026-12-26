@@ -44,6 +44,13 @@ const callSchema = new mongoose.Schema(
       default: "outbound",
     },
 
+    // Source of the call: single, bulk, inbound
+    source: {
+      type: String,
+      enum: ["single", "bulk", "inbound"],
+      default: "single",
+    },
+
     // ========================================================
     // CALL STATUS
     // ========================================================
@@ -92,6 +99,22 @@ const callSchema = new mongoose.Schema(
     summary: {
       type: String,
       default: null,
+    },
+
+    conversation: {
+      type: [{
+        type: { type: String, enum: ["user", "assistant"], required: true },
+        text: { type: String, required: true },
+        status: { type: String, enum: ["completed", "interrupted", "incomplete"], required: true },
+        turnId: { type: Number, required: true },
+        timestamp: { type: Number, required: true },
+        eventSequence: { type: Number, required: true },
+        languageCode: String,
+        speakerLabel: String,
+        interrupted: Boolean,
+        incomplete: Boolean,
+      }],
+      default: [],
     },
 
     language: {
@@ -184,6 +207,61 @@ const callSchema = new mongoose.Schema(
         "failed",
       ],
       default: "pending",
+    },
+
+    // analysisError captures the error message when post-call analysis
+    // fails after telephony completion. Optional; null when analysis
+    // succeeds or has not yet run.
+    analysisError: {
+      type: String,
+      default: null,
+    },
+
+    // analysisFailedAt records when post-call analysis failed. Optional;
+    // null when analysis succeeds or has not yet run.
+    analysisFailedAt: {
+      type: Date,
+      default: null,
+    },
+
+    // Telephony metadata
+    callerId: {
+      type: String,
+      default: null,
+    },
+
+    destinationNumber: {
+      type: String,
+      default: null,
+    },
+
+    recordingUrl: {
+      type: String,
+      default: null,
+    },
+
+    // ========================================================
+    // FINALIZATION OWNERSHIP / CUSTOMER PROJECTION
+    // ========================================================
+    // finalizationClaimed is an atomic ownership claim used to make
+    // per-call finalization concurrency-safe and idempotent on
+    // standalone MongoDB (no multi-document transactions assumed).
+    finalizationClaimed: {
+      type: Boolean,
+      default: false,
+    },
+
+    finalizationClaimedAt: {
+      type: Date,
+      default: null,
+    },
+
+    // customerProjectionApplied marks that this call's customer
+    // counters/projection have been applied exactly once. Used for
+    // crash recovery so a retried call never double-increments.
+    customerProjectionApplied: {
+      type: Boolean,
+      default: false,
     },
   },
   {

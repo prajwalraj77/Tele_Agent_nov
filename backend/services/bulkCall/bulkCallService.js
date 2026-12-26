@@ -115,6 +115,35 @@ async function getBulkCall(bulkId) {
   return await BulkCall.findOne({ bulkId }).lean();
 }
 
+// List bulk calls with server-side pagination.
+// Returns { bulkCalls, total, page, limit, totalPages }.
+// Preserves backward compatibility: listBulkCalls(limit) still works.
+async function listBulkCallsPaginated({
+  limit = 50,
+  page = 1,
+} = {}) {
+  const safeLimit = Math.min(Math.max(1, Number(limit) || 50), 200);
+  const safePage = Math.max(1, Number(page) || 1);
+  const skip = (safePage - 1) * safeLimit;
+
+  const [bulkCalls, total] = await Promise.all([
+    BulkCall.find({})
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(safeLimit)
+      .lean(),
+    BulkCall.countDocuments({}),
+  ]);
+
+  return {
+    bulkCalls,
+    total,
+    page: safePage,
+    limit: safeLimit,
+    totalPages: Math.ceil(total / safeLimit),
+  };
+}
+
 // List bulk calls.
 async function listBulkCalls(limit = 50) {
   return await BulkCall.find({})
@@ -128,7 +157,17 @@ async function updateBulkCallProgress(bulkId, updates) {
   return await BulkCall.findOneAndUpdate(
     { bulkId },
     { $set: updates },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
+  ).lean();
+}
+
+// Update campaign progress ONLY if still running.
+// Returns updated document or null if campaign is no longer running.
+async function updateBulkCallProgressIfRunning(bulkId, updates) {
+  return await BulkCall.findOneAndUpdate(
+    { bulkId, status: "running" },
+    { $set: updates },
+    { returnDocument: "after", runValidators: true },
   ).lean();
 }
 
@@ -143,7 +182,7 @@ async function updateNumberStatus(bulkId, index, updates) {
   return await BulkCall.findOneAndUpdate(
     { bulkId },
     { $set: setUpdates },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
   ).lean();
 }
 
@@ -172,7 +211,7 @@ async function startBulkCallCampaign(bulkId) {
         startedAt: new Date(),
       },
     },
-    { new: true, runValidators: true },
+    { returnDocument: "after", runValidators: true },
   ).lean();
 }
 
@@ -181,9 +220,11 @@ module.exports = {
   createBulkCall,
   getBulkCall,
   listBulkCalls,
+  listBulkCallsPaginated,
   updateBulkCallProgress,
   updateNumberStatus,
   setCampaignStatus,
   startBulkCallCampaign,
   DEFAULT_CONFIG,
+  updateBulkCallProgressIfRunning,
 };

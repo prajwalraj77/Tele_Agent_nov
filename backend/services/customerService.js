@@ -15,6 +15,29 @@ const INVALID_NAMES = new Set([
   "no name",
 ]);
 
+// projectedCallIds is bounded so the Customer document never grows
+// indefinitely. Durable per-call duplicate protection lives on the Call
+// document (summaryStatus/customerProjectionApplied), independent of this array.
+const MAX_PROJECTED_CALL_IDS = 100;
+
+// Trims projectedCallIds to the most recent MAX_PROJECTED_CALL_IDS entries so
+// the Customer document stays bounded in size.
+async function trimProjectedCallIds(customerId, projectedCallIds) {
+  if (
+    !Array.isArray(projectedCallIds) ||
+    projectedCallIds.length <= MAX_PROJECTED_CALL_IDS
+  ) {
+    return;
+  }
+
+  const trimmed = projectedCallIds.slice(-MAX_PROJECTED_CALL_IDS);
+
+  await Customer.updateOne(
+    { customerId },
+    { $set: { projectedCallIds: trimmed } },
+  );
+}
+
 function getValidCustomerName(name) {
   if (typeof name !== "string") {
     return null;
@@ -229,11 +252,16 @@ async function findOrCreateCustomerByPhoneNumber({
     throw new Error("Invalid phone number");
   }
 
+  // Extract base 10-digit number from normalized phone (remove +91 prefix if present)
+  const baseNumber = normalizedPhone.startsWith("+91")
+    ? normalizedPhone.slice(3)
+    : normalizedPhone;
+
   const possibleNumbers = [
-    normalizedPhone,
-    `+91${normalizedPhone}`,
-    `91${normalizedPhone}`,
-    `0${normalizedPhone}`,
+    `+91${baseNumber}`,
+    `91${baseNumber}`,
+    `0${baseNumber}`,
+    baseNumber,
   ];
 
   let customer = await Customer.findOne({
@@ -250,7 +278,7 @@ async function findOrCreateCustomerByPhoneNumber({
   customer = await Customer.create({
     customerId: generateCustomerId(),
     name: getValidCustomerName(name),
-    phoneNumber: `+91${normalizedPhone}`,
+    phoneNumber: `+91${baseNumber}`,
     source,
   });
 
@@ -312,11 +340,16 @@ async function getCustomerByPhoneNumber(phoneNumber) {
     return null;
   }
 
+  // Extract base 10-digit number from normalized phone (remove +91 prefix if present)
+  const baseNumber = normalizedPhone.startsWith("+91")
+    ? normalizedPhone.slice(3)
+    : normalizedPhone;
+
   const possibleNumbers = [
-    normalizedPhone,
-    `+91${normalizedPhone}`,
-    `91${normalizedPhone}`,
-    `0${normalizedPhone}`,
+    `+91${baseNumber}`,
+    `91${baseNumber}`,
+    `0${baseNumber}`,
+    baseNumber,
   ];
 
   return await Customer.findOne({
@@ -387,6 +420,8 @@ async function updateCustomerAfterCall(
     return null;
   }
 
+  const callId = callData?.callId || null;
+
   const explicitlyNotInterested =
     analysis?.interestStatus ===
       "not_interested" ||
@@ -397,7 +432,59 @@ async function updateCustomerAfterCall(
     callData?.endedAt ||
     new Date();
 
-  const updates = {
+  // Determine if this is an incoming or outgoing call
+  const isIncoming = callData?.direction === "inbound";
+  const isOutbound = callData?.direction === "outbound";
+
+  // Read the existing customer's interestScore for cumulative blending.
+  const existingCustomerForScore =
+    await Customer.findOne(
+      { customerId },
+      { interestScore: 1 },
+    ).lean();
+  const prevInterestScore =
+    existingCustomerForScore &&
+    typeof existingCustomerForScore.interestScore === "number"
+      ? existingCustomerForScore.interestScore
+      : null;
+
+  const callOutcome =
+    analysis?.callOutcome ||
+    callData?.callOutcome ||
+    null;
+
+  // Compute the cumulative interestScore (bounded 0-100).
+  // - Explicit not_interested can set interestScore to zero.
+  // - no_response must never reduce existing interestScore.
+  // - Otherwise, blend toward the current call's interest level.
+  let newInterestScore = null;
+
+  if (explicitlyNotInterested) {
+    newInterestScore = 0;
+  } else if (callOutcome === "no_response") {
+    // no_response must never reduce existing interestScore.
+    newInterestScore = prevInterestScore;
+  } else {
+    // Cumulative blend toward the current call's interest level.
+    // Interest only accumulates upward on positive/neutral calls; it is
+    // never reduced here (only explicit not_interested resets to zero,
+    // and no_response leaves it unchanged).
+    const callScore = analysis?.interestScore ?? null;
+    const base = prevInterestScore ?? 50;
+
+    if (callScore != null && callScore > base) {
+      newInterestScore = Math.min(
+        100,
+        Math.round(base + (callScore - base) * 0.4),
+      );
+    } else {
+      newInterestScore = base;
+    }
+
+    newInterestScore = Math.min(100, Math.max(0, newInterestScore));
+  }
+
+  const setUpdates = {
     latestCallId:
       callData?.callId || null,
 
@@ -416,6 +503,9 @@ async function updateCustomerAfterCall(
         ? "not_interested"
         : analysis?.interestStatus ||
           "uncertain",
+
+    // Cumulative customer interest score (0-100), never reduced by no_response.
+    interestScore: newInterestScore,
 
     doNotCall:
       explicitlyNotInterested
@@ -455,39 +545,154 @@ async function updateCustomerAfterCall(
       );
 
     if (validName) {
-      updates.name = validName;
+      setUpdates.name = validName;
     }
   }
 
   // Remove undefined fields.
-  Object.keys(updates).forEach(
+  Object.keys(setUpdates).forEach(
     (key) => {
       if (
-        updates[key] === undefined
+        setUpdates[key] === undefined
       ) {
-        delete updates[key];
+        delete setUpdates[key];
       }
     }
   );
 
-  // Conditional update: only update if this call is newer than
-  // or equal to the latest call already recorded.
-  // This prevents an older call's finalization from overwriting
-  // a newer call's customer memory.
-  // If no document matches, returns null (stale finalization detected).
-  return await Customer.findOneAndUpdate(
-    {
-      customerId,
-      $or: [
-        { latestCallAt: { $exists: false } },
-        { latestCallAt: { $lte: incomingCallEndedAt } },
-      ],
+  // Prepare the update with both $set and $inc.
+  // $addToSet records this callId in projectedCallIds so the customer's
+  // counters are incremented exactly once per call (idempotent projection).
+  const updateDoc = {
+    $set: setUpdates,
+    $inc: {
+      totalCalls: 1,
+      totalIncomingCalls: isIncoming ? 1 : 0,
+      totalOutgoingCalls: isOutbound ? 1 : 0,
     },
-    { $set: updates },
+  };
+
+  if (callId) {
+    updateDoc.$addToSet = {
+      projectedCallIds: callId,
+    };
+  }
+
+  // Conditional update: only apply if this call is not older than the
+  // customer's latest recorded call. This prevents an older call's
+  // finalization from overwriting newer customer memory.
+  // Idempotency (exactly-once per callId) is enforced by the Call document
+  // (summaryStatus/customerProjectionApplied) and the idempotency ledger in
+  // callFinalizer, not by projectedCallIds membership (which is bounded).
+  const filter = {
+    customerId,
+    $or: [
+      // Matches both missing and null latestCallAt (first-ever call).
+      { latestCallAt: null },
+      // This call is not older than the customer's latest recorded call.
+      { latestCallAt: { $lte: incomingCallEndedAt } },
+    ],
+  };
+
+  const result = await Customer.findOneAndUpdate(
+    filter,
+    updateDoc,
     {
       returnDocument: "after",
     }
   ).lean();
+
+  if (result) {
+    // Counters applied exactly once for this callId.
+    // Keep projectedCallIds bounded so the Customer document never grows
+    // indefinitely.
+    await trimProjectedCallIds(customerId, result.projectedCallIds);
+
+    return result;
+  }
+
+  // No document matched. Determine whether this call was already applied
+  // (idempotent skip) or whether a newer call owns the customer memory.
+  const customer = await Customer.findOne({ customerId }).lean();
+
+  if (!customer) {
+    throw new Error(
+      `updateCustomerAfterCall: customer not found: ${customerId}`,
+    );
+  }
+
+  if (
+    callId &&
+    Array.isArray(customer.projectedCallIds) &&
+    customer.projectedCallIds.includes(callId)
+  ) {
+    // Counters for this callId were already applied. Idempotent skip:
+    // return the current customer document (truthy) so the caller treats
+    // this as a successful, non-duplicate application.
+    return customer;
+  }
+
+  if (
+    customer.latestCallAt &&
+    new Date(customer.latestCallAt).getTime() >
+      incomingCallEndedAt.getTime()
+  ) {
+    // A newer call already owns the customer memory. Do not overwrite.
+    return null;
+  }
+
+  // Transient mismatch - retry a bounded number of times.
+  let retries = 0;
+  const maxRetries = 3;
+
+  while (retries < maxRetries) {
+    retries++;
+
+    await new Promise((resolve) =>
+      setTimeout(resolve, 50),
+    );
+
+    const retryResult = await Customer.findOneAndUpdate(
+      filter,
+      updateDoc,
+      {
+        returnDocument: "after",
+      }
+    ).lean();
+
+    if (retryResult) {
+      await trimProjectedCallIds(
+        customerId,
+        retryResult.projectedCallIds,
+      );
+
+      return retryResult;
+    }
+
+    const latest = await Customer.findOne({ customerId }).lean();
+
+    if (
+      latest &&
+      callId &&
+      Array.isArray(latest.projectedCallIds) &&
+      latest.projectedCallIds.includes(callId)
+    ) {
+      return latest;
+    }
+
+    if (
+      latest &&
+      latest.latestCallAt &&
+      new Date(latest.latestCallAt).getTime() >
+        incomingCallEndedAt.getTime()
+    ) {
+      return null;
+    }
+  }
+
+  throw new Error(
+    `updateCustomerAfterCall: could not apply customer update for call ${callId} after ${maxRetries} retries`,
+  );
 }
 
 // ============================================================
@@ -553,13 +758,18 @@ async function getCustomersForCRM({ limit = 50, page = 1 } = {}) {
       direction,
       status,
       interest,
+      interestScore: customer.interestScore ?? null,
       followUp,
       lastCalled,
       calls: totalCalls,
+      totalCalls,
+      totalIncomingCalls: customer.totalIncomingCalls ?? 0,
+      totalOutgoingCalls: customer.totalOutgoingCalls ?? 0,
       action: customer.customerId,
       // Additional useful fields
       inboundCalls,
       outboundCalls,
+      doNotCall: customer.doNotCall === true,
     };
   });
 
@@ -771,9 +981,12 @@ async function getCustomerDetailsForCRM(customerId) {
       name: customer.name,
       phoneNumber: customer.phoneNumber,
       interestStatus: customer.interestStatus,
+      interestScore: customer.interestScore ?? null,
       conversationSummary: customer.conversationSummary,
       conversationRate: customer.conversationRate,
       totalCalls,
+      totalIncomingCalls: customer.totalIncomingCalls ?? 0,
+      totalOutgoingCalls: customer.totalOutgoingCalls ?? 0,
       inboundCalls,
       outboundCalls,
       doNotCall: customer.doNotCall,
@@ -782,6 +995,27 @@ async function getCustomerDetailsForCRM(customerId) {
     latestCall: latestCallDetails,
     callHistory,
   };
+}
+
+// Appends a single call summary to the Customer's embedded recentCalls history
+// and atomically trims it to the latest 20 entries. Full Call records remain in
+// the Call collection and are never deleted.
+async function appendRecentCall(customerId, entry) {
+  if (!customerId) {
+    return;
+  }
+
+  await Customer.updateOne(
+    { customerId },
+    {
+      $push: {
+        recentCalls: {
+          $each: [entry],
+          $slice: -20,
+        },
+      },
+    },
+  );
 }
 
 module.exports = {
@@ -795,6 +1029,7 @@ module.exports = {
   updateCustomerSummary,
   updateCustomerName,
   updateCustomerAfterCall,
+  appendRecentCall,
   listCustomers,
   // CRM exports
   getCustomersForCRM,

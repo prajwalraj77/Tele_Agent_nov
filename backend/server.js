@@ -9,6 +9,7 @@ const { WebSocketServer } = require("ws");
 const callRoutes = require("./routes/callRoutes");
 const customerRoutes = require("./routes/customerRoutes");
 const exotelRoutes = require("./routes/exotelRoutes");
+const settingsRoutes = require("./routes/settingsRoutes");
 
 // Database and scheduled callback services.
 const { connectDatabase } = require("./database/connection");
@@ -16,6 +17,9 @@ const { startCallbackScheduler } = require("./services/callbackScheduler");
 
 // Browser WebSocket transport.
 const { handleBrowserConnection } = require("./transports/browser");
+
+// Monitoring WebSocket transport.
+const { handleMonitorConnection } = require("./services/call/monitorBroadcaster");
 
 // Exotel WebSocket transport.
 const {
@@ -83,6 +87,9 @@ app.use("/api/customers", customerRoutes);
 // Exotel API routes.
 app.use("/api/exotel", exotelRoutes);
 
+// Settings API routes.
+app.use("/api/settings", settingsRoutes);
+
 // ============================================================
 // WEBSOCKET SERVERS
 // ============================================================
@@ -94,6 +101,11 @@ const mediaWss = new WebSocketServer({
 
 // WebSocket server for Exotel audio.
 const exotelWss = new WebSocketServer({
+  noServer: true,
+});
+
+// WebSocket server for monitoring.
+const monitorWss = new WebSocketServer({
   noServer: true,
 });
 
@@ -121,6 +133,24 @@ server.on("upgrade", (request, socket, head) => {
       head,
       (ws) => {
         mediaWss.emit(
+          "connection",
+          ws,
+          request,
+        );
+      },
+    );
+
+    return;
+  }
+
+  // Routes monitoring connections.
+  if (url.pathname === "/monitor-stream") {
+    monitorWss.handleUpgrade(
+      request,
+      socket,
+      head,
+      (ws) => {
+        monitorWss.emit(
           "connection",
           ws,
           request,
@@ -211,8 +241,27 @@ exotelWss.on(
 );
 
 // ============================================================
-// START SERVER
+// MONITORING TRANSPORT
 // ============================================================
+
+// Handles monitoring WebSocket connections.
+monitorWss.on(
+  "connection",
+  async (ws, request) => {
+    try {
+      await handleMonitorConnection(ws, request);
+    } catch (error) {
+      console.error(
+        "Monitoring connection handler failed:",
+        error,
+      );
+
+      if (ws.readyState === ws.OPEN) {
+        ws.close();
+      }
+    }
+  },
+);
 
 // Connects services and starts the HTTP/WebSocket server.
 async function startServer() {

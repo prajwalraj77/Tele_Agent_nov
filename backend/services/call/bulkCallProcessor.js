@@ -11,11 +11,9 @@
 //   ↓
 // Call N is finalized
 //   ↓
-// MongoDB persistence is verified
+// MongoDB persistence is verified (hard gate)
 //   ↓
-// wait exactly 20 seconds
-//   ↓
-// Call N + 1
+// Call N + 1 starts immediately (no artificial delay)
 //
 // If MongoDB persistence fails:
 //
@@ -35,6 +33,7 @@ const Call =
 
 const {
   initiateExotelFlowCall,
+  hangupExotelCall,
 } = require(
   "../../transports/exotel/exotelCallService",
 );
@@ -52,12 +51,20 @@ const {
   "../callService",
 );
 
+// In-memory store for currently running campaign processors.
+//
+// This is acceptable for the current single-server MVP.
+// Later, move campaign locks/state to Redis or a queue such
+// as BullMQ when running multiple backend instances.
+const activeBulkProcessors =
+  new Map();
+
 const {
-  activeBulkProcessors,
   updateBulkCallProgress,
   updateNumberStatus,
+  updateBulkCallProgressIfRunning,
 } = require(
-  "./bulkCallService",
+  "../bulkCall/bulkCallService",
 );
 
 // ============================================================
@@ -74,6 +81,73 @@ function sleep(
         milliseconds,
       ),
   );
+}
+
+// ============================================================
+// ERROR CLASSIFICATION & FAILURE RECORDING
+// ============================================================
+
+function classifyProcessorError(error) {
+  const message = error?.message || "Unknown processor error";
+
+  if (message.includes("did not reach a final state")) {
+    return "Timeout; external call outcome uncertain";
+  }
+
+  if (message.includes("Unable to persist completed call data to MongoDB")) {
+    return "Persistence verification failed; external call outcome uncertain";
+  }
+
+  if (
+    message.includes("Exotel call initiation failed") ||
+    message.includes("Exotel did not return a call SID")
+  ) {
+    return `Exotel initiation error; external outcome requires verification: ${message}`;
+  }
+
+  return `Processor error; external outcome requires verification: ${message}`;
+}
+
+async function recordProcessorFailure(bulkId, error) {
+  const failureReason = classifyProcessorError(error);
+
+  const updates = {
+    status: "failed",
+    failureReason,
+    lastError: error?.message || "Unknown processor error",
+    completedAt: new Date(),
+  };
+
+  // Deliberately do not modify:
+  // currentCallId
+  // currentExternalCallSid
+  // currentIndex
+  // processedCount
+  // answeredCount
+  // failedCount
+  // noAnswerCount
+  //
+  // A processor exception does not prove the external
+  // call failed or that it never existed.
+
+  const updated = await updateBulkCallProgressIfRunning(bulkId, updates);
+
+  if (!updated) {
+    console.warn(
+      `[Bulk ${bulkId}] Failure state was not updated: ` +
+      `no document matched { bulkId, status: "running" }. ` +
+      `The campaign may already have changed state.`,
+    );
+
+    return false;
+  }
+
+  console.error(
+    `[Bulk ${bulkId}] Campaign marked failed.`,
+    failureReason,
+  );
+
+  return true;
 }
 
 // ============================================================
@@ -95,12 +169,20 @@ function sleep(
 // The normal Exotel flow should reach "completed" when
 // callFinalizer finishes.
 //
+// CRITICAL: During pause/cancel, we must continue polling the
+// active call to its terminal state. We do NOT suspend polling.
+// We only check flags to:
+// - Throw immediately if cancelled (so caller can handle hangup)
+// - Log pause state but continue polling if paused
+//
 // ============================================================
 
 async function waitForCallCompletion(
   callId,
   callSid,
   timeoutMs,
+  bulkId,
+  skipCancelledCheck = false,
 ) {
   const startedWaitingAt =
     Date.now();
@@ -119,6 +201,25 @@ async function waitForCallCompletion(
     ) {
       throw new Error(
         `Active call did not reach a final state within ${timeoutMs}ms.`,
+      );
+    }
+
+    // Check processor flags for cancel/pause
+    // We check these even during active call polling to respond quickly
+    const processor = bulkId ? activeBulkProcessors.get(bulkId) : null;
+
+    if (!skipCancelledCheck && processor?.cancelled) {
+      // Cancellation requested - throw immediately so caller can handle hangup
+      // The caller (processSingleCall) will handle the Exotel hangup request
+      throw new Error('Campaign cancelled during call wait');
+    }
+
+    if (processor?.pauseRequested) {
+      // Pause requested - log but CONTINUE polling the active call
+      // The active call must finish naturally. We do not suspend polling.
+      // The pause boundary is at the NEXT iteration (before next call).
+      console.log(
+        `[Bulk ${bulkId}] Pause requested - continuing to monitor active call ${callId || callSid}`,
       );
     }
 
@@ -172,110 +273,22 @@ async function waitForCallCompletion(
       `[Bulk] Call ${call.callId} current status: ${call.status}`,
     );
 
-    // --------------------------------------------------------
-    // FINAL SUCCESS STATE
-    // --------------------------------------------------------
-
-    if (
-      call.status ===
-      "completed"
-    ) {
-      // Do not return until finalization (analysis + customer
-      // persistence) has completed. summaryStatus is "pending"
-      // while Gemini analysis and customer update are in flight.
-      if (
-        call.summaryStatus ===
-        "pending"
-      ) {
-        await sleep(
-          pollIntervalMs,
-        );
-
-        continue;
-      }
-
-      // Only accept completed finalization.
-      if (
-        call.summaryStatus ===
-        "completed"
-      ) {
-        return call;
-      }
-
-      // summaryStatus === "failed" means required finalization failed.
-      throw new Error(
-        `Call finalization failed (summaryStatus: failed). Cannot proceed to next number.`,
-      );
-    }
+    const TERMINAL_STATUSES = ["completed", "no_answer", "failed"];
 
     // --------------------------------------------------------
-    // FINAL NO-ANSWER STATE
+    // TERMINAL TELEPHONY STATE
     // --------------------------------------------------------
+    // Advance when the call's telephony status reaches a terminal
+    // state. summaryStatus is tracked independently (analysis
+    // completion/failure) and must NOT block the next recipient.
+    // ============================================================
 
-    if (
-      call.status ===
-      "no_answer"
-    ) {
-      // Do not return until finalization (analysis + customer
-      // persistence) has completed.
-      if (
-        call.summaryStatus ===
-        "pending"
-      ) {
-        await sleep(
-          pollIntervalMs,
-        );
-
-        continue;
+    if (TERMINAL_STATUSES.includes(call.status)) {
+      // Mark active call as finalized in processor
+      if (processor) {
+        processor.activeCallFinalized = true;
       }
-
-      // Only accept completed finalization.
-      if (
-        call.summaryStatus ===
-        "completed"
-      ) {
-        return call;
-      }
-
-      // summaryStatus === "failed" means required finalization failed.
-      throw new Error(
-        `Call finalization failed (summaryStatus: failed). Cannot proceed to next number.`,
-      );
-    }
-
-    // --------------------------------------------------------
-    // FINAL FAILURE STATE
-    // --------------------------------------------------------
-
-    if (
-      call.status ===
-      "failed"
-    ) {
-      // Do not return until finalization (analysis + customer
-      // persistence) has completed.
-      if (
-        call.summaryStatus ===
-        "pending"
-      ) {
-        await sleep(
-          pollIntervalMs,
-        );
-
-        continue;
-      }
-
-      // Only accept completed finalization.
-      if (
-        call.summaryStatus ===
-        "completed"
-      ) {
-        return call;
-      }
-
-      // summaryStatus === "failed" means required finalization failed.
-      throw new Error(
-        `Call finalization failed (summaryStatus: failed). Cannot proceed to next number.`,
-      );
+      return call;
     }
 
     // --------------------------------------------------------
@@ -302,13 +315,13 @@ async function waitForCallCompletion(
 //
 // Required:
 // - record exists
-// - status is final
+// - status is final (completed / no_answer / failed)
 // - endedAt exists
 // - duration exists
 //
-// summaryStatus must be "completed" for the gate to pass.
-// "failed" means required finalization (customer/profile) failed.
-// "pending" means finalization still in progress.
+// summaryStatus is independent: "completed" means analysis succeeded,
+// "failed" means analysis failed but telephony ended. Either is
+// acceptable once the call has reached a terminal telephony status.
 //
 // ============================================================
 
@@ -346,12 +359,14 @@ async function verifyFinalizedCallPersistence(
     );
   }
 
-  // summaryStatus must be "completed" for successful finalization.
-  // "pending" means finalization incomplete; "failed" means required
-  // persistence failed. Only "completed" passes the gate.
+// summaryStatus is independent of telephony completion. "completed"
+// means analysis succeeded; "failed" means analysis failed but the
+// call itself ended. Both are acceptable after the call has reached a
+// terminal telephony status.
   if (
-    persistedCall.summaryStatus !==
-    "completed"
+    persistedCall.summaryStatus !== "completed" &&
+    persistedCall.summaryStatus !== "failed" &&
+    persistedCall.summaryStatus !== null
   ) {
     throw new Error(
       `Unable to persist completed call data to MongoDB: Call finalization did not complete successfully (summaryStatus: ${persistedCall.summaryStatus}).`,
@@ -531,6 +546,9 @@ async function processSingleCall(
           direction:
             "outbound",
 
+          source:
+            "bulk",
+
           status:
             "created",
 
@@ -620,6 +638,17 @@ async function processSingleCall(
       );
 
       // ------------------------------------------------------
+      // CHECK CANCELLATION BEFORE EXOTEL INITIATION
+      // ------------------------------------------------------
+      const processorBeforeInitiation = activeBulkProcessors.get(bulkId);
+      if (processorBeforeInitiation?.cancelled) {
+        console.log(
+          `[Bulk ${bulkId}] Cancellation detected before Exotel initiation - aborting`
+        );
+        throw new Error('Campaign cancelled before Exotel initiation');
+      }
+
+      // ------------------------------------------------------
       // START EXOTEL CALL
       // ------------------------------------------------------
 
@@ -666,6 +695,29 @@ async function processSingleCall(
       }
 
       // ------------------------------------------------------
+      // CHECK CANCELLATION AFTER EXOTEL INITIATION RETURNS SID
+      // ------------------------------------------------------
+      const processorAfterInitiation = activeBulkProcessors.get(bulkId);
+      if (processorAfterInitiation?.cancelled) {
+        console.log(
+          `[Bulk ${bulkId}] Cancellation detected after Exotel initiation - requesting hangup for ${result.callSid}`
+        );
+        // Request hangup for the call we just initiated
+        if (!processorAfterInitiation?.hangupRequested) {
+          processorAfterInitiation.hangupRequested = true;
+          try {
+            await hangupExotelCall(result.callSid);
+          } catch (hangupError) {
+            console.error(
+              `[Bulk ${bulkId}] Exotel hangup request failed for ${result.callSid}:`,
+              hangupError.message
+            );
+          }
+        }
+        throw new Error('Campaign cancelled after Exotel initiation');
+      }
+
+      // ------------------------------------------------------
       // SAVE EXOTEL SID
       // ------------------------------------------------------
 
@@ -700,6 +752,15 @@ async function processSingleCall(
         },
       );
 
+      // Update in-memory processor with current call tracking info
+      const processorForSID = activeBulkProcessors.get(bulkId);
+      if (processorForSID) {
+        processorForSID.currentExternalCallSid = result.callSid;
+        processorForSID.currentCallId = call.callId;
+        processorForSID.hangupRequested = false;
+        processorForSID.activeCallFinalized = false;
+      }
+
       console.log(
         `[Bulk ${bulkId}] Exotel SID: ${result.callSid}`,
       );
@@ -722,6 +783,7 @@ async function processSingleCall(
           call.callId,
           result.callSid,
           callTimeoutMs,
+          bulkId,
         );
 
       // ======================================================
@@ -868,51 +930,141 @@ async function processSingleCall(
       );
 
       // ------------------------------------------------------
-      // CRITICAL RULE:
-      //
-      // If the current call was already started and we cannot
-      // prove that its final data was persisted, we MUST NOT
-      // start another call.
-      //
-      // This is the exact safety requirement.
+      // HANDLE CANCELLATION BEFORE/AFTER EXOTEL INITIATION
+      // ------------------------------------------------------
+      // These cancellations happen before the call wait loop,
+      // so we don't need to wait for finalization - the call
+      // either wasn't started or we already requested hangup.
       // ------------------------------------------------------
 
-      if (
-        callId
-      ) {
+      const isCancellationBeforeInitiation =
+        error.message === 'Campaign cancelled before Exotel initiation';
+      const isCancellationAfterInitiation =
+        error.message === 'Campaign cancelled after Exotel initiation';
+
+      if (isCancellationBeforeInitiation || isCancellationAfterInitiation) {
+        console.log(
+          `[Bulk ${bulkId}] Cancellation during initiation phase: ${error.message}`
+        );
+        throw error;
+      }
+
+      // ------------------------------------------------------
+      // HANDLE CANCELLATION DURING ACTIVE CALL
+      // ------------------------------------------------------
+      // If the campaign was cancelled while waiting for the call,
+      // we must request Exotel hangup and continue monitoring
+      // until the call reaches a terminal state.
+      // ------------------------------------------------------
+
+      const isCancellationError =
+        error.message === 'Campaign cancelled during call wait';
+
+      if (isCancellationError) {
+        const processorForCancel = activeBulkProcessors.get(bulkId);
+        const callSidToHangup = processorForCancel?.currentExternalCallSid;
+
+        if (callSidToHangup && !processorForCancel?.hangupRequested) {
+          processorForCancel.hangupRequested = true;
+
+          console.log(
+            `[Bulk ${bulkId}] Cancellation requested - sending Exotel hangup for ${callSidToHangup}`,
+          );
+
+          try {
+            await hangupExotelCall(callSidToHangup);
+            console.log(
+              `[Bulk ${bulkId}] Exotel hangup request sent for ${callSidToHangup}`,
+            );
+          } catch (hangupError) {
+            // Log but continue - we still need to monitor the call
+            console.error(
+              `[Bulk ${bulkId}] Exotel hangup request failed for ${callSidToHangup}:`,
+              hangupError.message,
+            );
+          }
+        } else if (processorForCancel?.hangupRequested) {
+          console.log(
+            `[Bulk ${bulkId}] Hangup already requested for ${callSidToHangup}, skipping duplicate`,
+          );
+        }
+
+        // After requesting hangup, we must continue monitoring the call
+        // until it reaches a terminal state and is finalized.
+        // Re-enter the wait loop with a new timeout.
+        console.log(
+          `[Bulk ${bulkId}] Continuing to monitor call ${call.callId} after hangup request`,
+        );
+
         try {
+          const finalizedAfterCancel = await waitForCallCompletion(
+            call.callId,
+            result.callSid,
+            callTimeoutMs,
+            bulkId,
+            true,
+          );
+
+          // Call has been finalized after cancellation
+          if (processorForCancel) {
+            processorForCancel.activeCallFinalized = true;
+          }
+
+          // Verify persistence
+          const persistedAfterCancel = await verifyFinalizedCallPersistence(
+            call.callId,
+          );
+
+          // Update number status as cancelled
           await updateNumberStatus(
             bulkId,
             index,
             {
-              status:
-                "failed",
-
-              error:
-                error.message,
-
-              endedAt:
-                new Date(),
+              status: 'cancelled',
+              callId: persistedAfterCancel.callId,
+              externalCallSid: persistedAfterCancel.externalCallSid || result.callSid,
+              endedAt: persistedAfterCancel.endedAt,
+              durationSeconds: persistedAfterCancel.durationSeconds,
+              error: 'Campaign cancelled during call',
             },
           );
-        } catch (
-          numberUpdateError
-        ) {
-          console.error(
-            "Unable to update failed phone-number state:",
-            numberUpdateError.message,
+
+          // Update campaign progress
+          await updateBulkCallProgress(
+            bulkId,
+            {
+              currentCallId: null,
+              currentExternalCallSid: null,
+              lastPersistedCallId: persistedAfterCancel.callId,
+            },
           );
+
+          throw new Error('Campaign cancelled - call finalized');
+        } catch (monitorError) {
+          if (monitorError.message === 'Campaign cancelled - call finalized') {
+            throw monitorError;
+          }
+          // If monitoring fails, record as processor failure
+          throw monitorError;
         }
       }
 
       // ------------------------------------------------------
-      // DO NOT RETRY PERSISTENCE FAILURE
+      // ERROR CLASSIFICATION — NO AUTOMATIC RETRIES
       // ------------------------------------------------------
       //
-      // Retrying the phone call here could create duplicate
-      // calls while the previous call's data is uncertain.
+      // We must NOT mark a recipient failed when the external
+      // call outcome is uncertain.
       //
-      // Campaign stops instead.
+      // We must NOT retry when an external call may already
+      // have been accepted by Exotel.
+      //
+      // All errors during or after Exotel initiation are treated
+      // as uncertain external outcomes. They propagate to stop
+      // the campaign. The shared recordProcessorFailure helper
+      // preserves tracking fields and does not modify counters.
+      //
+      // Persistence gate failures are also uncertain outcomes.
       // ------------------------------------------------------
 
       const isPersistenceGateFailure =
@@ -923,29 +1075,14 @@ async function processSingleCall(
           "did not reach a final state",
         );
 
-      if (
-        isPersistenceGateFailure
-      ) {
+      // Persistence gate failures: uncertain outcome, stop campaign
+      if (isPersistenceGateFailure) {
         throw error;
       }
 
-      // If Exotel failed before a usable active call existed,
-      // retry according to campaign configuration.
-      if (
-        attempt <
-        maxRetries
-      ) {
-        console.log(
-          `[Bulk ${bulkId}] Retrying in ${retryDelayMs}ms...`,
-        );
-
-        await sleep(
-          retryDelayMs,
-        );
-
-        continue;
-      }
-
+      // All other errors (including Exotel initiation failures):
+      // uncertain external outcome — propagate and stop campaign.
+      // Do not mark recipient failed; do not retry.
       throw error;
     }
   }
@@ -974,13 +1111,6 @@ async function processBulkCall(
     );
   }
 
-  const gapBetweenCallsMs =
-    Math.max(
-      bulkCall.config?.gapBetweenCallsMs ||
-        20000,
-      20000,
-    );
-
   // ----------------------------------------------------------
   // PREVENT DUPLICATE PROCESSORS
   // ----------------------------------------------------------
@@ -1002,6 +1132,22 @@ async function processBulkCall(
       false,
 
     pauseRequested:
+      false,
+
+    // Track the current active call's Exotel SID for hangup on cancel
+    currentExternalCallSid:
+      null,
+
+    // Track the current call's internal ID for reference
+    currentCallId:
+      null,
+
+    // Track if a hangup has been requested to avoid duplicate requests
+    hangupRequested:
+      false,
+
+    // Track if the active call has been finalized after cancel/pause
+    activeCallFinalized:
       false,
   };
 
@@ -1087,48 +1233,53 @@ async function processBulkCall(
       // ------------------------------------------------------
       // PAUSE
       // ------------------------------------------------------
+      // Pause boundary is HERE - after active call has finished
+      // and before starting the next recipient.
+      // We persist 'paused' status to MongoDB when pause is requested.
 
-      while (
-        currentProcessor.pauseRequested
-      ) {
-        await sleep(
-          1000,
-        );
-
-        const refreshed =
-          activeBulkProcessors.get(
-            bulkId,
-          );
-
-        if (
-          !refreshed ||
-          refreshed.cancelled
-        ) {
-          break;
-        }
-      }
-
-      const refreshedProcessor =
-        activeBulkProcessors.get(
-          bulkId,
-        );
-
-      if (
-        !refreshedProcessor ||
-        refreshedProcessor.cancelled
-      ) {
+      if (currentProcessor.pauseRequested) {
+        // Persist paused state to MongoDB
+        console.log(`[Bulk ${bulkId}] Pause boundary reached - persisting paused state`);
         await updateBulkCallProgress(
           bulkId,
           {
-            status:
-              "cancelled",
-
-            completedAt:
-              new Date(),
+            status: "paused",
+            // Keep currentCallId/currentExternalCallSid for reference
           },
         );
 
-        return;
+        // Wait for resume or cancel
+        while (true) {
+          await sleep(1000);
+
+          const refreshed = activeBulkProcessors.get(bulkId);
+
+          if (!refreshed || refreshed.cancelled) {
+            // Cancelled while paused
+            await updateBulkCallProgress(
+              bulkId,
+              {
+                status: "cancelled",
+                completedAt: new Date(),
+                currentCallId: null,
+                currentExternalCallSid: null,
+              },
+            );
+            return;
+          }
+
+          if (!refreshed.pauseRequested) {
+            // Resumed - persist running state and continue
+            console.log(`[Bulk ${bulkId}] Resume received - continuing campaign`);
+            await updateBulkCallProgress(
+              bulkId,
+              {
+                status: "running",
+              },
+            );
+            break;
+          }
+        }
       }
 
       const numberData =
@@ -1166,46 +1317,56 @@ async function processBulkCall(
         error
       ) {
         // ====================================================
-        // HARD STOP
+        // HANDLE CANCELLATION SEPARATELY FROM FAILURES
+        // ====================================================
+        //
+        // If the error indicates cancellation was completed,
+        // do NOT call recordProcessorFailure. The campaign
+        // should be marked cancelled without failure reason.
+        // ====================================================
+
+        const isCancellationComplete =
+          error.message === 'Campaign cancelled - call finalized';
+
+        if (isCancellationComplete) {
+          console.log("");
+          console.log(
+            "########################################",
+          );
+          console.log(
+            `[Bulk ${bulkId}] CAMPAIGN CANCELLED - CALL FINALIZED`,
+          );
+          console.log(
+            "########################################",
+          );
+
+          // Update campaign to final cancelled state
+          await updateBulkCallProgress(
+            bulkId,
+            {
+              status: "cancelled",
+              completedAt: new Date(),
+              currentCallId: null,
+              currentExternalCallSid: null,
+              failureReason: null,
+              lastError: null,
+            },
+          );
+
+          return;
+        }
+
+        // ====================================================
+        // HARD STOP (genuine processor failure)
         // ====================================================
         //
         // Current call could not be safely finalized/persisted.
         //
         // NEVER continue to the next phone number.
+        // Preserve current-call tracking fields and counters.
         // ====================================================
 
-        failedCount++;
-
-        await updateBulkCallProgress(
-          bulkId,
-          {
-            status:
-              "failed",
-
-            failureReason:
-              "Unable to persist completed call data to MongoDB.",
-
-            lastError:
-              error.message,
-
-            currentCallId:
-              null,
-
-            currentExternalCallSid:
-              null,
-
-            processedCount,
-
-            answeredCount,
-
-            failedCount,
-
-            noAnswerCount,
-
-            completedAt:
-              new Date(),
-          },
-        );
+        await recordProcessorFailure(bulkId, error);
 
         console.error("");
         console.error(
@@ -1219,7 +1380,8 @@ async function processBulkCall(
         );
 
         console.error(
-          "Reason: Unable to persist completed call data to MongoDB.",
+          "Reason:",
+          classifyProcessorError(error),
         );
 
         console.error(
@@ -1290,54 +1452,7 @@ async function processBulkCall(
         },
       );
 
-      // ======================================================
-      // 20-SECOND GAP
-      // ======================================================
-      //
-      // For completed calls: this happens ONLY after the current
-      // call has been finalized AND MongoDB persistence has been
-      // verified (post-persistence delay).
-      //
-      // For skipped numbers (Do Not Call): no Exotel call is made
-      // and no Call persistence occurs. The delay is a campaign-
-      // level pacing delay to maintain consistent inter-number
-      // timing, NOT a post-persistence delay.
-      // ======================================================
-
-      if (
-        index <
-        bulkCall.phoneNumbers.length -
-          1
-      ) {
-        const gapMs =
-          gapBetweenCallsMs;
-
-        if (result.skipped) {
-          console.log("");
-          console.log(
-            `[Bulk ${bulkId}] Waiting exactly ${gapMs}ms before next call (skipped number)...`,
-          );
-        } else {
-          console.log("");
-          console.log(
-            `[Bulk ${bulkId}] Current call fully persisted.`,
-          );
-
-          console.log(
-            `[Bulk ${bulkId}] Waiting exactly ${gapMs}ms before next call...`,
-          );
-        }
-
-        await sleep(
-          gapMs,
-        );
-
-        console.log(
-          `[Bulk ${bulkId}] 20-second gap completed.`,
-        );
       }
-    }
-
     // ========================================================
     // CAMPAIGN COMPLETE
     // ========================================================
@@ -1394,28 +1509,7 @@ async function processBulkCall(
       error,
     );
 
-    await updateBulkCallProgress(
-      bulkId,
-      {
-        status:
-          "failed",
-
-        failureReason:
-          "Bulk campaign processor failed.",
-
-        lastError:
-          error.message,
-
-        completedAt:
-          new Date(),
-
-        currentCallId:
-          null,
-
-        currentExternalCallSid:
-          null,
-      },
-    );
+    await recordProcessorFailure(bulkId, error);
 
     throw error;
   } finally {
@@ -1447,6 +1541,9 @@ function startBulkCallInBackground(
 // ============================================================
 // PAUSE
 // ============================================================
+// Pause sets the pauseRequested flag. The processor will persist
+// the paused state to MongoDB at the next safe pause boundary
+// (after the active call finishes). This function returns immediately.
 
 function pauseBulkCall(
   bulkId,
@@ -1495,8 +1592,14 @@ function resumeBulkCall(
 // ============================================================
 // CANCEL
 // ============================================================
+// Cancellation sets the cancelled flag and updates MongoDB.
+// If an Exotel call is active, the processor (in processSingleCall)
+// will detect the cancelled flag, request Exotel hangup, and
+// continue monitoring until the call is finalized.
+// If no call is active, the campaign is marked cancelled immediately.
+// Uses "cancelling" state while active call is being finalized.
 
-function cancelBulkCall(
+async function cancelBulkCall(
   bulkId,
 ) {
   const processor =
@@ -1507,11 +1610,45 @@ function cancelBulkCall(
   if (
     !processor
   ) {
+    // No active processor - check MongoDB state
+    const bulkCall = await BulkCall.findOne({ bulkId });
+    if (bulkCall && (bulkCall.status === 'running' || bulkCall.status === 'cancelling')) {
+      // Stale running/cancelling state - mark as cancelled
+      await updateBulkCallProgress(bulkId, {
+        status: 'cancelled',
+        completedAt: new Date(),
+        currentCallId: null,
+        currentExternalCallSid: null,
+      });
+      return true;
+    }
     return false;
   }
 
-  processor.cancelled =
-    true;
+  processor.cancelled = true;
+
+  // If there's an active call, the processor will handle hangup
+  // and finalization. We update MongoDB to "cancelling" state.
+  const hasActiveCall = processor.currentExternalCallSid && !processor.activeCallFinalized;
+
+  if (hasActiveCall) {
+    console.log(
+      `[Bulk ${bulkId}] Cancel requested with active call ${processor.currentExternalCallSid} - processor will handle hangup and finalization`
+    );
+    // Update MongoDB to show cancellation in progress
+    await updateBulkCallProgress(bulkId, {
+      status: 'cancelling',
+      // Keep currentCallId/currentExternalCallSid for reference
+    });
+  } else {
+    // No active call - finalize immediately
+    await updateBulkCallProgress(bulkId, {
+      status: 'cancelled',
+      completedAt: new Date(),
+      currentCallId: null,
+      currentExternalCallSid: null,
+    });
+  }
 
   return true;
 }

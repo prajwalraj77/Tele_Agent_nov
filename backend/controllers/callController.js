@@ -22,6 +22,7 @@ const {
   updateCall,
   listPendingFollowUps,
   listRecentCalls,
+  listCallsPaginated,
 } = require("../services/callService");
 
 // Bulk call service (embedded phoneNumbers architecture)
@@ -29,7 +30,7 @@ const {
   parseAndNormalizeNumbers,
   createBulkCall,
   getBulkCall,
-  listBulkCalls,
+  listBulkCallsPaginated,
   startBulkCallCampaign,
 } = require("../services/bulkCall/bulkCallService");
 
@@ -97,6 +98,9 @@ async function initiateCall(req, res) {
 
       direction:
         "outbound",
+
+      source:
+        "single",
 
       status:
         "created",
@@ -358,12 +362,29 @@ async function getBulkCallStatus(req, res) {
 // List all bulk calls
 async function listBulkCallsHandler(req, res) {
   try {
-    const limit = Number(req.query.limit) || 50;
-    const bulkCalls = await listBulkCalls(limit);
+    const requestedLimit = Number(req.query.limit);
+    const requestedPage = Number(req.query.page);
+
+    const limit =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(requestedLimit, 200)
+        : 50;
+    const page =
+      Number.isFinite(requestedPage) && requestedPage > 0
+        ? requestedPage
+        : 1;
+
+    const result = await listBulkCallsPaginated({ limit, page });
 
     return res.json({
       success: true,
-      bulkCalls,
+      bulkCalls: result.bulkCalls,
+      pagination: {
+        page: result.page,
+        limit: result.limit,
+        total: result.total,
+        totalPages: result.totalPages,
+      },
     });
   } catch (error) {
     console.error("Failed to list bulk calls:", error);
@@ -381,6 +402,16 @@ async function pauseBulkCallHandler(req, res) {
     const paused = pauseBulkCall(bulkId);
 
     if (!paused) {
+      // Check if campaign exists in MongoDB to distinguish "never started" from "completed"
+      const bulkCall = await getBulkCall(bulkId);
+      if (bulkCall && bulkCall.status === "running") {
+        // MongoDB says running but no active processor — stale state
+        return res.status(409).json({
+          success: false,
+          message: "Campaign marked running but no active processor. It may have completed or crashed.",
+          code: "STALE_CAMPAIGN_STATE",
+        });
+      }
       return res.status(404).json({
         success: false,
         message: "Bulk call not found or not running",
@@ -407,6 +438,14 @@ async function resumeBulkCallHandler(req, res) {
     const resumed = resumeBulkCall(bulkId);
 
     if (!resumed) {
+      const bulkCall = await getBulkCall(bulkId);
+      if (bulkCall && bulkCall.status === "running") {
+        return res.status(409).json({
+          success: false,
+          message: "Campaign marked running but no active processor. It may have completed or crashed.",
+          code: "STALE_CAMPAIGN_STATE",
+        });
+      }
       return res.status(404).json({
         success: false,
         message: "Bulk call not found or not running",
@@ -430,9 +469,17 @@ async function resumeBulkCallHandler(req, res) {
 async function cancelBulkCallHandler(req, res) {
   try {
     const { bulkId } = req.params;
-    const cancelled = cancelBulkCall(bulkId);
+    const cancelled = await cancelBulkCall(bulkId);
 
     if (!cancelled) {
+      const bulkCall = await getBulkCall(bulkId);
+      if (bulkCall && bulkCall.status === "running") {
+        return res.status(409).json({
+          success: false,
+          message: "Campaign marked running but no active processor. It may have completed or crashed.",
+          code: "STALE_CAMPAIGN_STATE",
+        });
+      }
       return res.status(404).json({
         success: false,
         message: "Bulk call not found or not running",
@@ -519,18 +566,33 @@ async function getBulkCallCalls(req, res) {
 }
 
 // Returns recent calls.
+// Supports pagination via ?page and ?limit query params.
+// Backward compatible: omitting page/limit returns the first page (default limit 50).
 async function getCalls(req, res) {
   try {
-    const limit =
-      Number(req.query.limit) ||
-      50;
+    const requestedLimit = Number(req.query.limit);
+    const requestedPage = Number(req.query.page);
 
-    const calls =
-      await listRecentCalls(limit);
+    const limit =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(requestedLimit, 200)
+        : 50;
+    const page =
+      Number.isFinite(requestedPage) && requestedPage > 0
+        ? requestedPage
+        : 1;
+
+    const result = await listCallsPaginated({ limit, page });
 
     return res.json({
       success: true,
-      calls,
+      calls: result.calls,
+      pagination: {
+        page: result.page,
+        limit: result.limit,
+        total: result.total,
+        totalPages: result.totalPages,
+      },
     });
   } catch (error) {
     console.error(
@@ -575,6 +637,79 @@ async function getPendingFollowUps(
   }
 }
 
+// Returns dashboard statistics computed directly from MongoDB.
+// Uses countDocuments and aggregation pipelines to avoid loading all
+// documents into application memory.
+// Statuses are mutually exclusive: completed is terminal, answered is a
+// transient telephony state that did not reach completion, failed is a
+// technical failure (not counted as missed), no_answer is unanswered.
+// "missed" counts only calls that rang but were not answered (no_answer).
+async function getDashboardStats(req, res) {
+  try {
+    const Call = require("../models/Call");
+    const Customer = require("../models/Customer");
+    const BulkCall = require("../models/BulkCall");
+
+    const [
+      totalCalls,
+      completedCalls,
+      failedCalls,
+      answeredCalls,
+      noAnswerCalls,
+      inboundCalls,
+      outboundCalls,
+      totalCustomers,
+      interestedCustomers,
+      notInterestedCustomers,
+      activeCampaigns,
+      completedCampaigns,
+    ] = await Promise.all([
+      Call.countDocuments({}),
+      Call.countDocuments({ status: "completed" }),
+      Call.countDocuments({ status: "failed" }),
+      Call.countDocuments({ status: { $in: ["answered", "completed"] } }),
+      Call.countDocuments({ status: "no_answer" }),
+      Call.countDocuments({ direction: "inbound" }),
+      Call.countDocuments({ direction: "outbound" }),
+      Customer.countDocuments({}),
+      Customer.countDocuments({ interestScore: { $gt: 50 } }),
+      Customer.countDocuments({ $or: [{ interestScore: 0 }, { interestStatus: "not_interested" }] }),
+      BulkCall.countDocuments({ status: "running" }),
+      BulkCall.countDocuments({ status: "completed" }),
+    ]);
+
+    // Missed = calls that rang but were not answered.
+    // Technical failures (failed) are NOT counted as missed per business
+    // definition: failed means the call could not be initiated/connected,
+    // while no_answer means it rang but no one picked up.
+    const missedCalls = noAnswerCalls;
+
+    return res.json({
+      success: true,
+      stats: {
+        totalCalls,
+        completedCalls,
+        failedCalls,
+        answeredCalls,
+        missedCalls,
+        inboundCalls,
+        outboundCalls,
+        totalCustomers,
+        interestedCustomers,
+        notInterestedCustomers,
+        activeCampaigns,
+        completedCampaigns,
+      },
+    });
+  } catch (error) {
+    console.error("Failed to get dashboard stats:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+}
+
 module.exports = {
   initiateCall,
   initiateBulkCall,
@@ -587,5 +722,6 @@ module.exports = {
   getBulkCallCalls,
   getCalls,
   getPendingFollowUps,
+  getDashboardStats,
   waitForCallCompletion,
 };

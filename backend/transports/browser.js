@@ -10,8 +10,10 @@ const {
   updateCustomerName,
 } = require("../services/customerService");
 
-
 const { createCall } = require("../services/callService");
+
+const { callMonitor } = require("../services/call/monitor");
+
 
 // ============================================================
 // EXTRACT CUSTOMER NAME FROM TRANSCRIPT
@@ -76,24 +78,34 @@ async function handleBrowserConnection(ws, request) {
 
   let customer = null;
 
+  // Resolved customerId that is guaranteed to reference an existing Customer
+  // document. A client-supplied customerId is verified against the database
+  // before being reused; an unverified ID is never reused.
+  let resolvedCustomerId = null;
+
   if (customerId) {
     customer = await getCustomerById(customerId);
 
     if (!customer) {
-      // FIX: Generate new customerId instead of reusing the provided one
-      // which would fail due to unique constraint on customerId field
+      // The supplied browser customerId does not exist. Do not reuse it.
+      // Create a fresh customer instead so all downstream references use a
+      // real, verified customer ID.
       customer = await createCustomer({
         customerId: `CUS_${randomUUID()}`,
         source: "browser",
       });
 
-      console.log("New browser customer created:", customer.customerId);
+      console.log(
+        "Supplied browser customerId not found; created fresh customer:",
+        customer.customerId,
+      );
     } else {
+      resolvedCustomerId = customer.customerId;
       console.log("Existing browser customer found:", customer.customerId);
     }
   }
 
-  console.log("Browser Customer ID:", customerId);
+  console.log("Browser Customer ID:", resolvedCustomerId || customerId);
   console.log("Customer name:", customer?.name);
 
   console.log("Previous customer summary:", customer?.latestSummary);
@@ -103,8 +115,21 @@ async function handleBrowserConnection(ws, request) {
   // --------------------------------------------------
 
   const callId = `CALL_${randomUUID()}`;
+  const callStartedAt = Date.now();
 
   console.log("Call ID:", callId);
+
+  // Register call with monitoring service
+  if (callMonitor) {
+    callMonitor.registerCall(callId, {
+      callType: "inbound",
+      direction: "inbound",
+      source: "browser",
+      phoneNumber: null,
+      customerId: resolvedCustomerId || null,
+      customerName: customer?.name || null,
+    });
+  }
 
   console.log("Client connected to /media-stream");
 
@@ -128,6 +153,7 @@ async function handleBrowserConnection(ws, request) {
 
   try {
     voiceAgent = await createVoiceAgent({
+      callId,
       customerName: customer?.name || null,
 
       previousSummary: customer?.latestSummary || null,
@@ -191,7 +217,7 @@ async function handleBrowserConnection(ws, request) {
 
             const result = await findOrCreateCustomerByName({
               name: extractedName,
-              customerId,
+              customerId: resolvedCustomerId || customerId,
               source: "browser",
             });
 
@@ -301,6 +327,24 @@ You are Prajwal, the Tejo EV sales assistant. Do not ask the customer's name aga
 
     console.log("Browser client disconnected");
 
+    // Emit call.completed monitoring event
+    if (callMonitor) {
+      callMonitor.callCompleted(callId, {
+        durationMs: Date.now() - callStartedAt || null,
+        customerUtteranceCount: 0,
+        aiResponseCount: 0,
+        interruptionCount: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        fastestResponse: null,
+        slowestResponse: null,
+        finalCallStatus: "completed",
+        transcriptPersistence: "pending",
+        analysisStatus: "pending",
+      });
+    }
+
     // Close Gemini
 
     if (voiceAgent) {
@@ -344,7 +388,7 @@ You are Prajwal, the Tejo EV sales assistant. Do not ask the customer's name aga
         const call = await createCall({
           callId,
 
-          customerId: customer?.customerId || customerId,
+          customerId: resolvedCustomerId || customer?.customerId || customerId,
 
           summary: analysis.summary,
 
@@ -359,6 +403,8 @@ You are Prajwal, the Tejo EV sales assistant. Do not ask the customer's name aga
           callbackReason: analysis.callbackReason,
 
           nextAction: analysis.nextAction,
+
+          source: "inbound",
         });
 
         console.log("Call saved to MongoDB:", call.callId);
@@ -367,12 +413,18 @@ You are Prajwal, the Tejo EV sales assistant. Do not ask the customer's name aga
         // UPDATE CUSTOMER SUMMARY
         // ------------------------------------------
 
-        await updateCustomerSummary(customer?.customerId || customerId, analysis.summary);
+        await updateCustomerSummary(
+          resolvedCustomerId || customer?.customerId || customerId,
+          analysis.summary,
+        );
 
         console.log("Customer summary updated:", customer?.customerId || customerId);
 
         if (analysis.customerName) {
-          await updateCustomerName(customer?.customerId || customerId, analysis.customerName);
+          await updateCustomerName(
+            resolvedCustomerId || customer?.customerId || customerId,
+            analysis.customerName,
+          );
 
           console.log("Customer name updated:", analysis.customerName);
         }

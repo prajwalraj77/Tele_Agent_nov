@@ -14,6 +14,50 @@ let agentFlushed = false;
 // Session-closed state (prevents events after genuine session termination)
 let sessionClosed = false;
 
+// Error handler state (mirrors geminiLive.js)
+// Note: In production, `closed` and `sessionClosed` are separate.
+// `closed` blocks new messages; `sessionClosed` blocks transcript flushes.
+// Both are set to true on terminal error/close.
+let closed = false;
+let opened = false;
+let readySettled = false;
+
+function simulateErrorHandler() {
+  // Mirrors geminiLive.js onerror logic for established sessions
+  if (opened && readySettled) {
+    if (!closed) {
+      closed = true;
+      opened = false;
+      // responseActive = false; // not tracked in test utils
+      
+      // Finalize pending transcripts as incomplete
+      finalizeTranscripts();
+      
+      // Note: session.close() would be called here in production
+      // In tests we just verify the state changes
+    }
+  }
+  // If not yet opened (readySettled=false), the outer catch block handles cleanup
+}
+
+function simulateSessionReady() {
+  opened = true;
+  readySettled = true;
+}
+
+function simulateSessionClose() {
+  // Mirrors geminiLive.js onclose logic
+  opened = false;
+  closed = true; // Mark session as closed to prevent any further transcript processing
+  
+  // Finalize any pending transcripts
+  finalizeTranscripts();
+}
+
+function getClosed() { return closed; }
+function getOpened() { return opened; }
+function getReadySettled() { return readySettled; }
+
 function flushCustomerTranscript(status) {
   // Prevent duplicate flush of same utterance
   if (customerFlushed || sessionClosed) {
@@ -24,6 +68,7 @@ function flushCustomerTranscript(status) {
   }
 
   eventSequence++;
+  const currentSequence = eventSequence;
   const turnId = ++customerTurnId;
   const transcript = {
     type: "user",
@@ -31,7 +76,7 @@ function flushCustomerTranscript(status) {
     status,
     turnId,
     timestamp: Date.now(),
-    eventSequence: eventSequence++,
+    eventSequence: currentSequence,
   };
   if (status === "completed" || status === "incomplete" || status === "interrupted") {
     capturedTranscripts.push(transcript);
@@ -51,6 +96,7 @@ function flushAgentTranscript(status) {
   }
 
   eventSequence++;
+  const currentSequence = eventSequence;
   const turnId = ++agentTurnId;
   const transcript = {
     type: "assistant",
@@ -58,7 +104,7 @@ function flushAgentTranscript(status) {
     status,
     turnId,
     timestamp: Date.now(),
-    eventSequence: eventSequence++,
+    eventSequence: currentSequence,
   };
   if (status === "completed" || status === "incomplete" || status === "interrupted") {
     capturedTranscripts.push(transcript);
@@ -104,25 +150,23 @@ function addAgentTranscription(text) {
   agentTranscriptBuffer += text;
 }
 
-function finalizeTranscripts() {
-  if (sessionClosed) return;
-
-  if (customerTranscriptBuffer) {
-    flushCustomerTranscript("incomplete");
+// Simulate receiving a transcription message (checks closed like production onmessage)
+function simulateCustomerMessage(text) {
+  if (closed) return false; // Blocked like production
+  if (customerFlushed) {
+    resetCustomerFlushed();
   }
-  if (agentTranscriptBuffer) {
-    flushAgentTranscript("incomplete");
-  }
-
-  sessionClosed = true;
+  customerTranscriptBuffer += text;
+  return true;
 }
 
-function resetCustomerFlushed() {
-  customerFlushed = false;
-}
-
-function resetAgentFlushed() {
-  agentFlushed = false;
+function simulateAgentMessage(text) {
+  if (closed) return false; // Blocked like production
+  if (agentFlushed) {
+    resetAgentFlushed();
+  }
+  agentTranscriptBuffer += text;
+  return true;
 }
 
 function resetState() {
@@ -135,6 +179,9 @@ function resetState() {
   customerFlushed = false;
   agentFlushed = false;
   sessionClosed = false;
+  closed = false;
+  opened = false;
+  readySettled = false;
 }
 
 function getCapturedTranscripts() { return capturedTranscripts; }
@@ -176,4 +223,14 @@ module.exports = {
   resetAgentFlushed,
   addCustomerTranscription,
   addAgentTranscription,
+  // Error handler simulation
+  simulateErrorHandler,
+  simulateSessionReady,
+  simulateSessionClose,
+  getClosed,
+  getOpened,
+  getReadySettled,
+  // Message simulation
+  simulateCustomerMessage,
+  simulateAgentMessage,
 };

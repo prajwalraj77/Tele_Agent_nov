@@ -27,6 +27,11 @@ function normalizePhoneNumber(phone) {
   let normalized = String(phone).trim();
   normalized = normalized.replace(/[^\d+]/g, "");
 
+  // If already in canonical +91XXXXXXXXXX format, return as-is (idempotent)
+  if (normalized.startsWith("+91") && normalized.length === 13) {
+    return normalized;
+  }
+
   // Remove leading + if present
   const hasPlus = normalized.startsWith("+");
   if (hasPlus) {
@@ -69,3 +74,24 @@ function normalizePhoneNumberForExotel(phone) {
 }
 
 module.exports.normalizePhoneNumberForExotel = normalizePhoneNumberForExotel;
+
+/**
+ * Generates all possible phone number formats for a given normalized number
+ * to use in database queries (handles legacy formats).
+ * @param {string} normalizedPhone - Phone in +91XXXXXXXXXX format
+ * @returns {string[]} Array of possible phone number formats
+ */
+function generatePhoneVariants(normalizedPhone) {
+  if (!normalizedPhone || !normalizedPhone.startsWith("+91")) {
+    return [];
+  }
+  const baseNumber = normalizedPhone.slice(3); // Remove +91 prefix
+  return [
+    `+91${baseNumber}`,
+    `91${baseNumber}`,
+    `0${baseNumber}`,
+    baseNumber,
+  ];
+}
+
+module.exports.generatePhoneVariants = generatePhoneVariants;

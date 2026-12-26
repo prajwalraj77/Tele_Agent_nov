@@ -1,4 +1,3 @@
-//
 // ============================================================
 // VOICE AGENT ORCHESTRATOR
 // ============================================================
@@ -14,6 +13,9 @@ const {
   buildInitialGreeting,
 } = require("../services/gemini/geminiPrompts");
 
+const { callMonitor } = require("../services/call/monitor");
+
+const Settings = require("../models/Settings");
 
 async function createVoiceAgent({
   customerExists = false,
@@ -21,6 +23,8 @@ async function createVoiceAgent({
   firstName = null,
   previousSummary = null,
   direction = "inbound",
+  callId = null,
+  callSid = null,
 
   onAudio,
   onTranscript,
@@ -34,6 +38,21 @@ async function createVoiceAgent({
   let geminiSession = null;
   let closed = false;
 
+  // Fetch saved voice settings
+  let voiceSettings = {};
+  try {
+    const settings = await Settings.findOne();
+    if (settings) {
+      voiceSettings = {
+        voiceName: settings.voiceName,
+        speakingStyle: settings.speakingStyle,
+        customSpeakingInstructions: settings.customSpeakingInstructions,
+      };
+    }
+  } catch (settingsError) {
+    console.warn("Failed to load voice settings, using defaults:", settingsError.message);
+  }
+
   try {
     // ========================================================
     // CREATE GEMINI LIVE SESSION
@@ -45,6 +64,13 @@ async function createVoiceAgent({
       firstName,
       previousSummary,
       direction,
+      callId,
+      callSid,
+
+      // Voice configuration
+      voiceName: voiceSettings.voiceName,
+      speakingStyle: voiceSettings.speakingStyle,
+      customSpeakingInstructions: voiceSettings.customSpeakingInstructions,
 
       onAudio: (audioData) => {
         if (closed) {
@@ -59,12 +85,45 @@ async function createVoiceAgent({
           return;
         }
 
+        // Emit monitoring event for transcript
+        if (callId && callMonitor) {
+          if (transcript.type === "user") {
+            callMonitor.customerTranscript(callId, {
+              text: transcript.text,
+              languageCode: transcript.languageCode,
+              turnId: transcript.turnId,
+              eventSequence: transcript.eventSequence,
+              timestamp: transcript.timestamp || Date.now(),
+            });
+          } else if (transcript.type === "assistant") {
+            callMonitor.aiTranscript(callId, {
+              text: transcript.text,
+              languageCode: transcript.languageCode,
+              turnId: transcript.turnId,
+              eventSequence: transcript.eventSequence,
+              timestamp: transcript.timestamp || Date.now(),
+            });
+          }
+        }
+
         onTranscript?.(transcript);
       },
 
       onInterrupted: () => {
         if (closed) {
           return;
+        }
+
+        // Emit interruption monitoring event
+        if (callId && callMonitor) {
+          callMonitor.callInterrupted(callId, {
+            interruptedTurnId: null,
+            source: "customer",
+            aiAudioStopped: true,
+            customerSpeechCaptured: false,
+            aiResumed: false,
+            timestampMs: Date.now(),
+          });
         }
 
         onInterrupted?.();
@@ -75,12 +134,29 @@ async function createVoiceAgent({
           return;
         }
 
+        // Emit AI response started monitoring event
+        if (callId && callMonitor) {
+          callMonitor.aiResponseStarted(callId, {
+            turnId: null,
+            timestampMs: Date.now(),
+          });
+        }
+
         onResponseStart?.();
       },
 
       onResponseComplete: () => {
         if (closed) {
           return;
+        }
+
+        // Emit AI response completed monitoring event
+        if (callId && callMonitor) {
+          callMonitor.aiResponseCompleted(callId, {
+            turnId: null,
+            responseDurationMs: null,
+            timestampMs: Date.now(),
+          });
         }
 
         onResponseComplete?.();
@@ -122,82 +198,41 @@ async function createVoiceAgent({
     console.log("Voice Agent created successfully.");
 
     // ========================================================
-    // START INBOUND CONVERSATION
+    // TRIGGER INITIAL KANNADA GREETING
     // ========================================================
-
-    const greeting = buildInitialGreeting(
-      {
-        name:
-          firstName ||
-          customerName ||
-          null,
-      },
-      previousSummary
-        ? [
-            {
-              type: "previous_summary",
-              text: previousSummary,
-            },
-          ]
-        : [],
-      direction,
-    );
-
-    // Trigger the initial inbound greeting.
-    console.log(`[TIMING] greeting_send ${Date.now()}`);
-    geminiSession.sendText(greeting);
-
+    // The Gemini Live session waits for user input before generating
+    // its first response. Proactively send the Kannada greeting via
+    // sendClientContent() (deterministic, turnComplete=true) so the
+    // model speaks immediately instead of waiting ~13.7s for customer
+    // audio. The greeting is sent before any customer audio is flushed,
+    // so it is processed as the first user turn.
     // ========================================================
-    // RETURN VOICE AGENT INTERFACE
-    // ========================================================
+    try {
+      const greetingText = buildInitialGreeting(
+        { name: firstName || customerName },
+        [],
+        direction,
+      );
+      console.log(
+        `[TIMING] greeting_trigger_send ${Date.now()} callId=${callId} callSid=${callSid}`,
+      );
+      geminiSession.sendClientContent({
+        turns: [
+          {
+            role: "user",
+            parts: [{ text: greetingText }],
+          },
+        ],
+        turnComplete: true,
+      });
+      console.log(
+        `[TIMING] greeting_trigger_complete ${Date.now()} callId=${callId} callSid=${callSid}`,
+      );
+    } catch (greetingError) {
+      console.error("Failed to send initial greeting:", greetingError);
+    }
 
-    return {
-      sendAudio(base64Audio) {
-        if (
-          closed ||
-          !geminiSession ||
-          !base64Audio
-        ) {
-          return;
-        }
-
-        geminiSession.sendAudio(base64Audio);
-      },
-
-      sendText(text) {
-        if (
-          closed ||
-          !geminiSession ||
-          !text
-        ) {
-          return;
-        }
-
-        geminiSession.sendText(text);
-      },
-
-      isOpen() {
-        return (
-          !closed &&
-          Boolean(
-            geminiSession?.isOpen(),
-          )
-        );
-      },
-
-      close() {
-        if (closed) {
-          return;
-        }
-
-        closed = true;
-
-        if (geminiSession) {
-          geminiSession.close();
-          geminiSession = null;
-        }
-      },
-    };
+    return geminiSession;
   } catch (error) {
     console.error(
       "Failed to create Voice Agent:",
@@ -212,7 +247,6 @@ async function createVoiceAgent({
     throw error;
   }
 }
-
 
 module.exports = {
   createVoiceAgent,

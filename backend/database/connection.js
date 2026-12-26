@@ -1,9 +1,23 @@
 const mongoose = require("mongoose");
 
+// Verifies the MongoDB deployment supports multi-document ACID transactions
+// via a no-op transaction probe. Does not write any data. Fails fast if the
+// deployment does not support transactions.
+async function verifyTransactionSupport() {
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      // intentional no-op probe
+    });
+  } finally {
+    await session.endSession();
+  }
+}
+
 async function connectDatabase() {
   try {
     const uri = process.env.MONGODB_URI;
-    
+
     if (!uri) {
       throw new Error("MONGODB_URI environment variable is not set");
     }
@@ -21,8 +35,13 @@ async function connectDatabase() {
       family: 4,
     });
 
+    // Fail-fast: verify MongoDB supports multi-document ACID transactions
+    // before the server accepts traffic. Call finalization requires
+    // transactions for correctness.
+    await verifyTransactionSupport();
+
     console.log(
-      "MongoDB connected successfully"
+      "MongoDB connected successfully",
     );
   } catch (error) {
     console.error(

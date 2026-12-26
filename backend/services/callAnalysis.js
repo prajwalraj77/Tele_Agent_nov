@@ -16,13 +16,80 @@ const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
 });
 
+// ============================================================
 // NVIDIA Configuration (Primary)
+// ============================================================
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
 const NVIDIA_ANALYSIS_MODEL =
   process.env.NVIDIA_ANALYSIS_MODEL ||
-  "nemotron-3.5-super-vl-120b-a12b";
+  "nvidia/nemotron-3-super-120b-a12b";
 const NVIDIA_ANALYSIS_TIMEOUT_MS =
-  parseInt(process.env.NVIDIA_ANALYSIS_TIMEOUT_MS, 10) || 30000;
+  parseInt(process.env.NVIDIA_ANALYSIS_TIMEOUT_MS, 10) || 12000;
+const NVIDIA_MAX_RETRIES =
+  parseInt(process.env.NVIDIA_MAX_RETRIES, 10) || 1;
+const NVIDIA_RETRY_BASE_DELAY_MS =
+  parseInt(process.env.NVIDIA_RETRY_BASE_DELAY_MS, 10) || 1000;
+const NVIDIA_CIRCUIT_BREAKER_THRESHOLD =
+  parseInt(process.env.NVIDIA_CIRCUIT_BREAKER_THRESHOLD, 10) || 3;
+const NVIDIA_CIRCUIT_BREAKER_RESET_MS =
+  parseInt(process.env.NVIDIA_CIRCUIT_BREAKER_RESET_MS, 10) || 300000;
+
+// Circuit breaker state
+const nvidiaCircuitBreaker = {
+  failures: 0,
+  lastFailure: 0,
+  isOpen: false,
+};
+
+function checkNVIDIACircuitBreaker() {
+  if (nvidiaCircuitBreaker.isOpen) {
+    const elapsed = Date.now() - nvidiaCircuitBreaker.lastFailure;
+    if (elapsed >= NVIDIA_CIRCUIT_BREAKER_RESET_MS) {
+      // Reset circuit breaker
+      nvidiaCircuitBreaker.failures = 0;
+      nvidiaCircuitBreaker.isOpen = false;
+      console.log("[NVIDIA] Circuit breaker reset, allowing requests");
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function recordNVIDIAFailure() {
+  nvidiaCircuitBreaker.failures++;
+  nvidiaCircuitBreaker.lastFailure = Date.now();
+  if (nvidiaCircuitBreaker.failures >= NVIDIA_CIRCUIT_BREAKER_THRESHOLD) {
+    nvidiaCircuitBreaker.isOpen = true;
+    console.warn(
+      `[NVIDIA] Circuit breaker opened after ${nvidiaCircuitBreaker.failures} consecutive failures. Will retry after ${NVIDIA_CIRCUIT_BREAKER_RESET_MS}ms.`
+    );
+  }
+}
+
+function recordNVIDIASuccess() {
+  if (nvidiaCircuitBreaker.failures > 0) {
+    nvidiaCircuitBreaker.failures = 0;
+    nvidiaCircuitBreaker.isOpen = false;
+    console.log("[NVIDIA] Circuit breaker closed, successes recorded");
+  }
+}
+
+// Create axios instance with connection pooling
+const nvidiaAxios = axios.create({
+  baseURL: "https://integrate.api.nvidia.com/v1",
+  timeout: NVIDIA_ANALYSIS_TIMEOUT_MS,
+  httpAgent: new (require("http").Agent)({ keepAlive: true, maxSockets: 5 }),
+  httpsAgent: new (require("https").Agent)({ keepAlive: true, maxSockets: 5 }),
+});
+
+nvidiaAxios.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    // Don't reject here, let the calling function handle it
+    return Promise.reject(error);
+  },
+);
 
 // Gemini Configuration (Fallback)
 const PRIMARY_ANALYSIS_MODEL =
@@ -44,7 +111,7 @@ const ANALYSIS_FALLBACK_CHAIN = [
   ...FALLBACK_MODELS.map((model) => ({ provider: "gemini", model })),
 ].filter((entry) => entry.model);
 
-const ANALYSIS_TIMEOUT_MS = 30000;
+const ANALYSIS_TIMEOUT_MS = 15000;
 
 // Customer Profile is now deterministic Node.js merge (no external API call)
 // Kept for compatibility with existing exports
@@ -55,6 +122,10 @@ const VALID_OUTCOMES = [
   "demo_visit_confirmed",
   "not_interested",
   "no_response",
+];
+
+const VALID_INTEREST_SCORES = [
+  // Valid interest score range 0-100
 ];
 
 const VALID_INTEREST_STATUSES = [
@@ -98,7 +169,7 @@ async function generateGeminiContent({
   contents,
   operationName,
   timeoutMs = 30000,
-  maxRetries = 2,
+  maxRetries = 1,
 }) {
   for (
     let attempt = 1;
@@ -213,96 +284,32 @@ async function generateNVIDIAContent({
   contents,
   operationName,
   timeoutMs = NVIDIA_ANALYSIS_TIMEOUT_MS,
+  maxRetries = NVIDIA_MAX_RETRIES,
 }) {
   if (!NVIDIA_API_KEY) {
     throw new Error("NVIDIA_API_KEY not configured");
   }
 
-  try {
-    console.log(
-      `NVIDIA ${operationName} request: model=${model}`,
-    );
+  // Check circuit breaker before attempting
+  if (checkNVIDIACircuitBreaker()) {
+    throw new Error("NVIDIA circuit breaker is open, skipping to fallback");
+  }
 
-    const response = await axios.post(
-      "https://integrate.api.nvidia.com/v1/chat/completions",
-      {
-        model,
-        messages: [{ role: "user", content: contents }],
-        temperature: 0.1,
-        max_tokens: 2048,
-        top_p: 0.95,
-      },
-      {
-        timeout: timeoutMs,
-        headers: {
-          Authorization: `Bearer ${NVIDIA_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-      },
-    );
+  const startTime = Date.now();
+  let lastError = null;
 
-    const text = response.data.choices?.[0]?.message?.content;
-    if (!text) {
-      throw new Error("Empty NVIDIA response");
-    }
-
-    // Return in same format as Gemini response for compatibility
-    return { text };
-  } catch (error) {
-    const message = error?.message || "";
-    const status = error?.response?.status;
-
-    // Don't retry on auth failures
-    if (status === 401 || status === 403) {
-      console.error(
-        `NVIDIA ${operationName} authentication failed (status=${status}). Will fall back to Gemini.`,
-      );
-      throw error;
-    }
-
-    const retryable =
-      status === 429 ||
-      status === 500 ||
-      status === 502 ||
-      status === 503 ||
-      status === 504 ||
-      message
-        .toLowerCase()
-        .includes("timed out") ||
-      error?.code === "ECONNABORTED" ||
-      message
-        .toLowerCase()
-        .includes("timeout");
-
-    console.error(
-      `NVIDIA ${operationName} failed: model=${model}, status=${status}, retryable=${retryable}`,
-    );
-
-    if (error?.response?.data) {
-      console.error(
-        JSON.stringify(error.response.data),
-      );
-    } else {
-      console.error(message);
-    }
-
-    if (!retryable) {
-      throw error;
-    }
-
-    // Single retry for NVIDIA
-    const delay = 2000;
-    console.warn(
-      `Retrying NVIDIA ${operationName} in ${delay}ms...`,
-    );
-
-    await new Promise((resolve) =>
-      setTimeout(resolve, delay),
-    );
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    const attemptStartTime = Date.now();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const response = await axios.post(
-        "https://integrate.api.nvidia.com/v1/chat/completions",
+      console.log(
+        `[NVIDIA] ${operationName} request: model=${model}, attempt=${attempt}/${maxRetries}, timeout=${timeoutMs}ms`
+      );
+
+      const response = await nvidiaAxios.post(
+        "/chat/completions",
         {
           model,
           messages: [{ role: "user", content: contents }],
@@ -311,7 +318,7 @@ async function generateNVIDIAContent({
           top_p: 0.95,
         },
         {
-          timeout: timeoutMs,
+          signal: controller.signal,
           headers: {
             Authorization: `Bearer ${NVIDIA_API_KEY}`,
             "Content-Type": "application/json",
@@ -319,20 +326,91 @@ async function generateNVIDIAContent({
         },
       );
 
+      clearTimeout(timeoutId);
+
       const text = response.data.choices?.[0]?.message?.content;
       if (!text) {
-        throw new Error("Empty NVIDIA response on retry");
+        throw new Error("Empty NVIDIA response");
       }
 
-      return { text };
-    } catch (retryError) {
-      console.error(
-        `NVIDIA ${operationName} retry failed:`,
-        retryError?.message || retryError,
+      const elapsedMs = Date.now() - attemptStartTime;
+      const totalElapsedMs = Date.now() - startTime;
+      recordNVIDIASuccess();
+
+      console.log(
+        `[NVIDIA] ${operationName} success: model=${model}, attempt=${attempt}, elapsed=${elapsedMs}ms, totalElapsed=${totalElapsedMs}ms`
       );
-      throw retryError;
+
+      return { text };
+    } catch (error) {
+      clearTimeout(timeoutId);
+
+      const message = error?.message || "";
+      const status = error?.response?.status;
+      const code = error?.code;
+      const elapsedMs = Date.now() - attemptStartTime;
+      const totalElapsedMs = Date.now() - startTime;
+
+      // Don't retry on auth failures
+      if (status === 401 || status === 403) {
+        console.error(
+          `[NVIDIA] ${operationName} authentication failed (status=${status}). Will fall back to Gemini.`
+        );
+        throw error;
+      }
+
+      const isAborted = error?.name === "AbortError" || code === "ECONNABORTED";
+      const isTimeout =
+        isAborted ||
+        message.toLowerCase().includes("timed out") ||
+        message.toLowerCase().includes("timeout");
+
+      const retryable =
+        status === 429 ||
+        status === 500 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        isTimeout;
+
+      console.error(
+        `[NVIDIA] ${operationName} failed: model=${model}, attempt=${attempt}/${maxRetries}, status=${status}, code=${code}, elapsed=${elapsedMs}ms, retryable=${retryable}, error=${message}`
+      );
+
+      if (error?.response?.data) {
+        console.error(
+          `[NVIDIA] Response data: ${JSON.stringify(error.response.data)}`
+        );
+      } else {
+        console.error(message);
+      }
+
+      lastError = error;
+
+      if (!retryable || attempt >= maxRetries) {
+        recordNVIDIAFailure();
+        const totalElapsedMs = Date.now() - startTime;
+        console.warn(
+          `[NVIDIA] ${operationName} exhausted retries: model=${model}, attempts=${attempt}, totalElapsed=${totalElapsedMs}ms. Falling back to next provider.`
+        );
+        throw error;
+      }
+
+      // Exponential backoff: 1s, 2s, 4s, ...
+      const delay = NVIDIA_RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1);
+      console.warn(
+        `[NVIDIA] Retrying in ${delay}ms... (attempt ${attempt + 1}/${maxRetries})`
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
+
+  // All retries exhausted
+  const totalElapsedMs = Date.now() - startTime;
+  console.error(
+    `[NVIDIA] ${operationName} all retries failed: model=${model}, totalElapsed=${totalElapsedMs}ms`
+  );
+  throw lastError;
 }
 
 // ============================================================
@@ -343,10 +421,13 @@ async function generateAnalysisContent(
   contents,
 ) {
   let lastError = null;
+  const totalStartTime = Date.now();
 
   for (let index = 0; index < ANALYSIS_FALLBACK_CHAIN.length; index++) {
     const entry = ANALYSIS_FALLBACK_CHAIN[index];
     const { provider, model } = entry;
+    const isLast = index === ANALYSIS_FALLBACK_CHAIN.length - 1;
+    const attemptStartTime = Date.now();
 
     try {
       if (provider === "nvidia") {
@@ -355,6 +436,7 @@ async function generateAnalysisContent(
           contents,
           operationName: "analysis",
           timeoutMs: NVIDIA_ANALYSIS_TIMEOUT_MS,
+          maxRetries: NVIDIA_MAX_RETRIES,
         });
       } else {
         return await generateGeminiContent({
@@ -362,20 +444,32 @@ async function generateAnalysisContent(
           contents,
           operationName: "analysis",
           timeoutMs: ANALYSIS_TIMEOUT_MS,
-          maxRetries: 2,
+          maxRetries: 1,
         });
       }
     } catch (error) {
+      const elapsedMs = Date.now() - attemptStartTime;
+      const totalElapsedMs = Date.now() - totalStartTime;
+
       lastError = error;
 
-      if (index < ANALYSIS_FALLBACK_CHAIN.length - 1) {
+      console.error(
+        `[ANALYSIS] Provider: ${provider}, Model: ${model}, Elapsed: ${elapsedMs}ms, TotalElapsed: ${totalElapsedMs}ms, Fallback: ${!isLast}, Error: ${error?.message || error}`
+      );
+
+      if (!isLast) {
         const nextModel = ANALYSIS_FALLBACK_CHAIN[index + 1].model;
         console.warn(
-          `${provider.toUpperCase()} analysis model ${model} unavailable. Trying fallback model ${nextModel}.`,
+          `[ANALYSIS] ${provider.toUpperCase()} model ${model} failed after ${elapsedMs}ms. Falling back to ${nextModel}.`
         );
       }
     }
   }
+
+  const totalElapsedMs = Date.now() - totalStartTime;
+  console.error(
+    `[ANALYSIS] All providers failed after ${totalElapsedMs}ms. Last error: ${lastError?.message || lastError}`
+  );
 
   throw lastError ||
     new Error(
@@ -1080,6 +1174,34 @@ Do not add explanations.
       analysis.callbackReason =
         null;
     }
+
+    // Calculate per-call interestScore based on interestStatus and callOutcome.
+    // NOTE: no_response must never reduce the interest score; it leaves the
+    // per-call score at the base level derived from interestStatus. The
+    // customer's persisted interestScore is blended cumulatively in
+    // customerService.updateCustomerAfterCall.
+    let interestScore = null;
+    if (analysis.interestStatus === "interested") {
+      interestScore = 70; // Base score for interested
+    } else if (analysis.interestStatus === "not_interested") {
+      interestScore = 0;
+    } else if (analysis.interestStatus === "uncertain") {
+      interestScore = 30; // Base score for uncertain
+    }
+
+    // Adjust based on callOutcome. no_response intentionally does NOT reduce
+    // the score here (see cumulative blend in customerService).
+    if (analysis.callOutcome === "callback_requested") {
+      interestScore = Math.min(100, (interestScore || 50) + 15);
+    } else if (analysis.callOutcome === "demo_visit_confirmed") {
+      interestScore = Math.min(100, (interestScore || 50) + 20);
+    } else if (analysis.callOutcome === "not_interested") {
+      interestScore = 0;
+    }
+    // no_response: leave interestScore at the base level derived from
+    // interestStatus; never reduce.
+
+    analysis.interestScore = interestScore;
 
     return analysis;
   } catch (error) {

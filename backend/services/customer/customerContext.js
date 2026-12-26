@@ -3,12 +3,14 @@
 // ============================================================
 // Finds a customer using their phone number and prepares the
 // combined customer conversation context for the AI.
+// This is the SINGLE SOURCE OF TRUTH for customer lookup.
 // ============================================================
 
 const Customer = require("../../models/Customer");
-const { normalizePhoneNumber } = require("../phoneNormalizer");
+const { normalizePhoneNumber, generatePhoneVariants } = require("../phoneNormalizer");
 
 // Finds a customer using multiple Indian phone formats.
+// Uses generatePhoneVariants for consistent lookup across all formats.
 async function findCustomerByPhone(phone) {
   const normalizedPhone =
     normalizePhoneNumber(phone);
@@ -17,12 +19,7 @@ async function findCustomerByPhone(phone) {
     return null;
   }
 
-  const possibleNumbers = [
-    normalizedPhone,
-    `+91${normalizedPhone}`,
-    `91${normalizedPhone}`,
-    `0${normalizedPhone}`,
-  ];
+  const possibleNumbers = generatePhoneVariants(normalizedPhone);
 
   return await Customer.findOne({
     phoneNumber: {
@@ -32,6 +29,7 @@ async function findCustomerByPhone(phone) {
 }
 
 // Gets the customer context before a call.
+// This is the SINGLE source of truth for customer lookup.
 async function getCustomerContext(phone) {
   const normalizedPhone =
     normalizePhoneNumber(phone);
@@ -65,7 +63,11 @@ async function getCustomerContext(phone) {
       conversationRate: null,
       phoneNumber: null,
       interestStatus: null,
+      interestScore: null,
       doNotCall: false,
+      totalCalls: 0,
+      totalIncomingCalls: 0,
+      totalOutgoingCalls: 0,
       customer: null,
     };
   }
@@ -90,9 +92,13 @@ async function getCustomerContext(phone) {
       firstName: null,
       previousSummary: null,
       conversationRate: null,
-      phoneNumber: `+91${normalizedPhone}`,
+      phoneNumber: `+91${normalizedPhone.slice(3)}`,
       interestStatus: null,
+      interestScore: null,
       doNotCall: false,
+      totalCalls: 0,
+      totalIncomingCalls: 0,
+      totalOutgoingCalls: 0,
       customer: null,
     };
   }
@@ -148,6 +154,11 @@ async function getCustomerContext(phone) {
   );
 
   console.log(
+    "Interest Score:",
+    customer.interestScore ?? "Not calculated",
+  );
+
+  console.log(
     "Conversation rate:",
     conversationRate ??
       "Not calculated",
@@ -156,6 +167,21 @@ async function getCustomerContext(phone) {
   console.log(
     "Do Not Call:",
     customer.doNotCall === true,
+  );
+
+  console.log(
+    "Total Calls:",
+    customer.totalCalls ?? 0,
+  );
+
+  console.log(
+    "Incoming Calls:",
+    customer.totalIncomingCalls ?? 0,
+  );
+
+  console.log(
+    "Outgoing Calls:",
+    customer.totalOutgoingCalls ?? 0,
   );
 
   console.log(
@@ -188,13 +214,20 @@ async function getCustomerContext(phone) {
 
     phoneNumber:
       customer.phoneNumber ||
-      `+91${normalizedPhone}`,
+      `+91${normalizedPhone.slice(3)}`,
 
     interestStatus:
       customer.interestStatus || null,
 
+    interestScore:
+      customer.interestScore ?? null,
+
     doNotCall:
       customer.doNotCall === true,
+
+    totalCalls: customer.totalCalls ?? 0,
+    totalIncomingCalls: customer.totalIncomingCalls ?? 0,
+    totalOutgoingCalls: customer.totalOutgoingCalls ?? 0,
 
     customer,
   };

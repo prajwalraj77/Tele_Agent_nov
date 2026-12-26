@@ -134,17 +134,16 @@ function createExotelClient(ws, state) {
 
       state.audioChunksSent++;
 
-      if (state.firstExotelAudioAt === null) {
-        state.firstExotelAudioAt = Date.now();
+      if (state.firstAudioSendInvoked === null) {
+        state.firstAudioSendInvoked = Date.now();
 
         console.log(
-          "First AI audio sent to Exotel after:",
-          state.firstExotelAudioAt - state.callStartedAt,
+          "First AI audio send invoked after:",
+          state.firstAudioSendInvoked - state.exotelStartReceivedAt,
           "ms",
         );
-        console.log(`[TIMING] exotel_first_audio_send ${Date.now()}`);
+        console.log(`[TIMING] first_audio_send_invoked ${Date.now()} callSid=${state.callSid}`);
       }
-
       return true;
     } catch (error) {
       console.error("Failed to send audio to Exotel:", error);

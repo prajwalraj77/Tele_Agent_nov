@@ -120,7 +120,7 @@ async function markCallbackProcessing(
     },
 
     {
-      new: true,
+      returnDocument: "after",
     },
   );
 }
@@ -140,7 +140,7 @@ async function markCallbackCompleted(
     },
 
     {
-      new: true,
+      returnDocument: "after",
     },
   );
 }
@@ -160,7 +160,7 @@ async function markCallbackFailed(
       callbackReason: reason,
     },
     {
-      new: true,
+      returnDocument: "after",
     },
   );
 }

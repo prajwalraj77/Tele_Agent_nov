@@ -137,6 +137,7 @@ const bulkCallSchema =
           "created",
           "running",
           "paused",
+          "cancelling",
           "completed",
           "failed",
           "cancelled",
