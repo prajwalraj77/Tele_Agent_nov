@@ -149,6 +149,11 @@ const customerSchema = new mongoose.Schema(
       default: null,
     },
 
+    nextAction: {
+      type: String,
+      default: null,
+    },
+
     // Call statistics
     totalCalls: {
       type: Number,

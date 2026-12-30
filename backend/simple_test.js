@@ -20,7 +20,7 @@ async function test() {
   const bulkCall = await createBulkCall({
     name: 'Runtime Verification Campaign',
     phoneNumbers: numbers,
-    config: { gapBetweenCallsMs: 20000, callTimeoutMs: 300000 }  // 5 minutes
+    config: { gapBetweenCallsMs: 0, callTimeoutMs: 300000 }  // no artificial gap
   });
   console.log('Campaign created:', bulkCall.bulkId);
   

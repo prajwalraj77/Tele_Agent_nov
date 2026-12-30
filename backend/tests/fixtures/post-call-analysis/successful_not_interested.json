@@ -1,0 +1,31 @@
+{
+  "callId": "CALL_test_not_interested_003",
+  "customerId": "CUS_test_notint_003",
+  "phoneNumber": "+919999999993",
+  "direction": "outbound",
+  "source": "bulk",
+  "bulkId": "BULK_test_campaign_003",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "status": "success",
+  "analysis": {
+    "customerName": null,
+    "summary": "Customer explicitly stated they are not interested in electric vehicles and asked not to be contacted again. No further follow-up required.",
+    "language": "English",
+    "interestStatus": "not_interested",
+    "callOutcome": "not_interested",
+    "followUpRequired": false,
+    "callbackDate": null,
+    "callbackTime": null,
+    "callbackReason": null,
+    "nextAction": null,
+    "interestScore": 0
+  },
+  "conversation": [
+    { "type": "assistant", "text": "Hello, this is Tejo EV calling about our electric scooters.", "turnId": 1 },
+    { "type": "user", "text": "I am not interested. Please don't call me again.", "turnId": 2 },
+    { "type": "assistant", "text": "Understood. I will remove your number from our contact list.", "turnId": 3 }
+  ],
+  "conversationRate": 10,
+  "conversationSummary": "Customer explicitly not interested, requested no further contact."
+}

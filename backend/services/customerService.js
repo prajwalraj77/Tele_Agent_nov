@@ -535,6 +535,11 @@ async function updateCustomerAfterCall(
         ? null
         : analysis?.callbackReason ||
           null,
+
+    nextAction:
+      explicitlyNotInterested
+        ? null
+        : analysis?.nextAction || null,
   };
 
   // Only update name if provided and valid.

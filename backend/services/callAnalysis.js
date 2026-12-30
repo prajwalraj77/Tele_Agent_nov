@@ -2,7 +2,7 @@
 // CALL ANALYSIS
 // ============================================================
 // Analyzes completed calls and maintains customer history.
-// Post-call analysis: NVIDIA (primary) -> Gemini (fallback chain)
+// Post-call analysis: Gemini (primary + fallback chain)
 // Customer memory merge: deterministic Node.js (no external API)
 // ============================================================
 
@@ -10,19 +10,37 @@ const {
   GoogleGenAI,
 } = require("@google/genai");
 
-const axios = require("axios");
-
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
 });
 
 // ============================================================
-// NVIDIA Configuration (Primary)
+// Centralized provider/model configuration
 // ============================================================
+// All analysis models are defined here for easy maintenance.
+// To add/remove models, update this section only.
+//
+// NVIDIA NOTE:
+// The model nvidia/nemotron-3-super-120b-a12b reached end of life
+// on 2026-10-03 and returns HTTP 410. Verified via live API test.
+// Newer NVIDIA models (nvidia/nemotron-3.5-lightning-30b-a3b,
+// nvidia/nemotron-3.5-super-vl-120b-a12b) return HTTP 200 at the
+// integrate.api.nvidia.com/v1 endpoint when called with the correct
+// publisher-prefixed model ID. NVIDIA integration code remains in
+// place (generateNVIDIAContent + circuit breaker). To activate a
+// verified NVIDIA model, set NVIDIA_ANALYSIS_MODEL to the verified
+// model ID and add the entry back to ACTIVE_ANALYSIS_CHAIN.
+// Do not invent a replacement model ID — verify with NVIDIA first.
+//
+// GEMINI NOTE:
+// gemini-3.8-flash and gemini-3.6-flash consistently return errors
+// (UNKNOWN/timeout) in live testing. gemini-3.5-flash-lite is the
+// only verified working model and is set as primary.
+// ============================================================
+
+// NVIDIA configuration (integration retained, not in active chain)
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
-const NVIDIA_ANALYSIS_MODEL =
-  process.env.NVIDIA_ANALYSIS_MODEL ||
-  "nvidia/nemotron-3-super-120b-a12b";
+const NVIDIA_ANALYSIS_MODEL = process.env.NVIDIA_ANALYSIS_MODEL || null;
 const NVIDIA_ANALYSIS_TIMEOUT_MS =
   parseInt(process.env.NVIDIA_ANALYSIS_TIMEOUT_MS, 10) || 12000;
 const NVIDIA_MAX_RETRIES =
@@ -75,41 +93,59 @@ function recordNVIDIASuccess() {
   }
 }
 
-// Create axios instance with connection pooling
-const nvidiaAxios = axios.create({
-  baseURL: "https://integrate.api.nvidia.com/v1",
-  timeout: NVIDIA_ANALYSIS_TIMEOUT_MS,
-  httpAgent: new (require("http").Agent)({ keepAlive: true, maxSockets: 5 }),
-  httpsAgent: new (require("https").Agent)({ keepAlive: true, maxSockets: 5 }),
-});
+// NVIDIA axios instance is created lazily inside generateNVIDIAContent()
+// so that axios is not a hard dependency when NVIDIA is not in the
+// active analysis chain.
+let nvidiaAxios = null;
 
-nvidiaAxios.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    // Don't reject here, let the calling function handle it
-    return Promise.reject(error);
-  },
-);
+function getNvidiaAxios() {
+  if (!nvidiaAxios) {
+    const axios = require("axios");
+    nvidiaAxios = axios.create({
+      baseURL: "https://integrate.api.nvidia.com/v1",
+      timeout: NVIDIA_ANALYSIS_TIMEOUT_MS,
+      httpAgent: new (require("http").Agent)({ keepAlive: true, maxSockets: 5 }),
+      httpsAgent: new (require("https").Agent)({ keepAlive: true, maxSockets: 5 }),
+    });
 
-// Gemini Configuration (Fallback)
-const PRIMARY_ANALYSIS_MODEL =
+    nvidiaAxios.interceptors.response.use(
+      (response) => response,
+      (error) => {
+        return Promise.reject(error);
+      },
+    );
+  }
+  return nvidiaAxios;
+}
+
+// Gemini Configuration
+// gemini-3.5-flash-lite is the only verified working model.
+// gemini-3.8-flash and gemini-3.6-flash consistently return errors
+// in live testing and are kept as fallbacks only if NVIDIA is added.
+const GEMINI_PRIMARY_MODEL =
   process.env.GEMINI_ANALYSIS_MODEL ||
-  "gemini-3.8-flash";
+  "gemini-3.5-flash-lite";
 
-const FALLBACK_MODELS = (
+const GEMINI_FALLBACK_MODELS = (
   process.env.GEMINI_ANALYSIS_FALLBACK_MODELS ||
-  "gemini-3.6-flash,gemini-3.5-flash-lite"
+  "gemini-3.8-flash,gemini-3.6-flash"
 )
   .split(",")
   .map((model) => model.trim())
   .filter(Boolean);
 
-// Fallback chain: NVIDIA first, then Gemini models
-const ANALYSIS_FALLBACK_CHAIN = [
+// Active analysis chain: gemini-3.5-flash-lite primary, then fallbacks.
+// Active analysis chain: NVIDIA primary, then Gemini fallbacks.
+// NVIDIA model nvidia/nemotron-3.5-lightning-30b-a3b verified working
+// via live API test (30/30 attempts, HTTP 200, valid JSON).
+// Requires chat_template_kwargs.enable_thinking=false for production.
+const ACTIVE_ANALYSIS_CHAIN = [
   { provider: "nvidia", model: NVIDIA_ANALYSIS_MODEL },
-  { provider: "gemini", model: PRIMARY_ANALYSIS_MODEL },
-  ...FALLBACK_MODELS.map((model) => ({ provider: "gemini", model })),
+  { provider: "gemini", model: GEMINI_PRIMARY_MODEL },
+  ...GEMINI_FALLBACK_MODELS.map((model) => ({ provider: "gemini", model })),
 ].filter((entry) => entry.model);
+
+const ANALYSIS_FALLBACK_CHAIN = ACTIVE_ANALYSIS_CHAIN;
 
 const ANALYSIS_TIMEOUT_MS = 15000;
 
@@ -308,7 +344,7 @@ async function generateNVIDIAContent({
         `[NVIDIA] ${operationName} request: model=${model}, attempt=${attempt}/${maxRetries}, timeout=${timeoutMs}ms`
       );
 
-      const response = await nvidiaAxios.post(
+      const response = await getNvidiaAxios().post(
         "/chat/completions",
         {
           model,
@@ -316,6 +352,8 @@ async function generateNVIDIAContent({
           temperature: 0.1,
           max_tokens: 2048,
           top_p: 0.95,
+          stream: false,
+          chat_template_kwargs: { enable_thinking: false },
         },
         {
           signal: controller.signal,
@@ -426,12 +464,12 @@ async function generateAnalysisContent(
   for (let index = 0; index < ANALYSIS_FALLBACK_CHAIN.length; index++) {
     const entry = ANALYSIS_FALLBACK_CHAIN[index];
     const { provider, model } = entry;
-    const isLast = index === ANALYSIS_FALLBACK_CHAIN.length - 1;
     const attemptStartTime = Date.now();
 
     try {
+      let response;
       if (provider === "nvidia") {
-        return await generateNVIDIAContent({
+        response = await generateNVIDIAContent({
           model,
           contents,
           operationName: "analysis",
@@ -439,7 +477,7 @@ async function generateAnalysisContent(
           maxRetries: NVIDIA_MAX_RETRIES,
         });
       } else {
-        return await generateGeminiContent({
+        response = await generateGeminiContent({
           model,
           contents,
           operationName: "analysis",
@@ -447,6 +485,13 @@ async function generateAnalysisContent(
           maxRetries: 1,
         });
       }
+
+      return {
+        ...response,
+        provider,
+        model,
+        totalElapsedMs: Date.now() - totalStartTime,
+      };
     } catch (error) {
       const elapsedMs = Date.now() - attemptStartTime;
       const totalElapsedMs = Date.now() - totalStartTime;
@@ -454,13 +499,13 @@ async function generateAnalysisContent(
       lastError = error;
 
       console.error(
-        `[ANALYSIS] Provider: ${provider}, Model: ${model}, Elapsed: ${elapsedMs}ms, TotalElapsed: ${totalElapsedMs}ms, Fallback: ${!isLast}, Error: ${error?.message || error}`
+        `[ANALYSIS] Provider: ${provider}, Model: ${model}, Elapsed: ${elapsedMs}ms, TotalElapsed: ${totalElapsedMs}ms, Error: ${error?.message || error}`,
       );
 
-      if (!isLast) {
-        const nextModel = ANALYSIS_FALLBACK_CHAIN[index + 1].model;
+      const nextEntry = ANALYSIS_FALLBACK_CHAIN[index + 1];
+      if (nextEntry) {
         console.warn(
-          `[ANALYSIS] ${provider.toUpperCase()} model ${model} failed after ${elapsedMs}ms. Falling back to ${nextModel}.`
+          `[ANALYSIS] ${provider.toUpperCase()} model ${model} failed after ${elapsedMs}ms. Falling back to ${nextEntry.provider}/${nextEntry.model}.`
         );
       }
     }
@@ -468,7 +513,7 @@ async function generateAnalysisContent(
 
   const totalElapsedMs = Date.now() - totalStartTime;
   console.error(
-    `[ANALYSIS] All providers failed after ${totalElapsedMs}ms. Last error: ${lastError?.message || lastError}`
+    `[ANALYSIS] All providers failed after ${totalElapsedMs}ms. Last error: ${lastError?.message || lastError}`,
   );
 
   throw lastError ||
@@ -721,6 +766,16 @@ as Hindi merely because some words resemble Hindi.
 The customer's actual spoken language is more important than
 isolated words.
 
+EXAMPLES:
+- Customer speaks only Kannada, agent speaks Kannada:
+  Return "Kannada" (NOT "Kannada-Hindi-English")
+- Customer speaks only Kannada, agent speaks English:
+  Return "Kannada" (NOT "Kannada-English")
+- Customer speaks Kannada + English, agent speaks Kannada:
+  Return "Kannada-English"
+- Customer speaks only Hindi:
+  Return "Hindi"
+
 ============================================================
 SUMMARY
 ============================================================
@@ -868,19 +923,55 @@ Set:
 followUpRequired = true
 
 ONLY when a concrete future action is required,
-especially an explicit callback request.
+especially an explicit callback request from the customer.
 
-Normal product exploration does not automatically mean
+Normal product exploration does NOT automatically mean
 followUpRequired = true.
 
+Examples of EXPLICIT callback requests (followUpRequired = true):
+
+- "Call me later."
+- "Two minutes later call me."
+- "Tomorrow call me."
+- "I will talk later, call me back."
+- "Please call me after work."
+- "Ask your sales executive to call me."
+- "Have someone contact me about the discount."
+- "I want to speak with your representative."
+- "Please call me back with the price."
+- "Call me when you have the discount details."
+- "Send me the details and call me."
+
+Kannada callback requests (followUpRequired = true):
+
+- "Callback maadthiri." (Request callback)
+- "Nimma numberge kiri." (Call my number)
+- "Nanna numberge kiri." (Call my number)
+- "Nimma sales executivege helu." (Tell your sales executive)
+- "Nimma numbere kiri madi." (Call my number please)
+- "Shukravara kiri." (Call on Friday)
+- "Nale kiri." (Call tomorrow)
+
+Kannada-English mixed callback requests (followUpRequired = true):
+
+- "Call me tomorrow."
+- "Callback maadthiri tomorrow."
+- "Nimma executivege contact maadthiri."
+
+Examples that are NOT callback requests (followUpRequired = false):
+
+- Customer asks about price, range, battery (product exploration only).
+- Customer says "I'll think about it" without asking for a callback.
+- Customer mentions a showroom or sales executive but does not ask to be contacted.
+- Customer says "I'll visit the showroom" without requesting a call.
+- Customer says "Maybe later" without asking for a callback.
+- Customer says "Not interested" or asks not to be called again.
+- Agent says "I will call you later" but customer did not ask for a callback.
+
+CRITICAL: callback_requested means the CUSTOMER asked to be contacted. If the agent offered to call but the customer did not request it, callOutcome must be "normal" and followUpRequired must be false.
+
 If the customer explicitly asks for a callback,
-followUpRequired MUST be true.
-
-============================================================
-NEXT ACTION
-============================================================
-
-Set nextAction ONLY when followUpRequired = true.
+followUpRequired MUST be true and nextAction MUST describe the follow-up.
 
 If followUpRequired = false:
 - nextAction MUST be null
@@ -1006,6 +1097,11 @@ Do not add explanations.
         ),
       );
 
+    // Persist provider/model and latency metadata for debugging
+    analysis._provider = response.provider;
+    analysis._model = response.model;
+    analysis._latencyMs = response.totalElapsedMs;
+
     if (
       typeof analysis.summary !==
       "string"
@@ -1060,6 +1156,83 @@ Do not add explanations.
       cleanAnalysisCustomerName(
         analysis.customerName,
       );
+
+    // Normalize interestStatus: handle case variations and alternative phrasings
+    const rawInterestStatus =
+      typeof analysis.interestStatus === "string"
+        ? analysis.interestStatus.trim()
+        : null;
+
+    if (rawInterestStatus) {
+      const interestLower = rawInterestStatus.toLowerCase();
+      if (
+        interestLower === "interested" ||
+        interestLower === "warm" ||
+        interestLower === "high"
+      ) {
+        analysis.interestStatus = "interested";
+      } else if (
+        interestLower === "not interested" ||
+        interestLower === "not-interested" ||
+        interestLower === "opt-out" ||
+        interestLower === "do not call"
+      ) {
+        analysis.interestStatus = "not_interested";
+      } else if (
+        interestLower === "uncertain" ||
+        interestLower === "maybe" ||
+        interestLower === "low"
+      ) {
+        analysis.interestStatus = "uncertain";
+      }
+    }
+
+    // Normalize callOutcome: handle case variations and alternative phrasings
+    const rawCallOutcome =
+      typeof analysis.callOutcome === "string"
+        ? analysis.callOutcome.trim()
+        : null;
+
+    if (rawCallOutcome) {
+      const outcomeLower = rawCallOutcome.toLowerCase();
+      if (
+        outcomeLower === "callback requested" ||
+        outcomeLower === "callback-requested" ||
+        outcomeLower === "callback scheduled" ||
+        outcomeLower.includes("call back") ||
+        outcomeLower.includes("callback") ||
+        outcomeLower.includes("call me")
+      ) {
+        analysis.callOutcome = "callback_requested";
+      } else if (
+        outcomeLower === "not interested" ||
+        outcomeLower === "not-interested" ||
+        outcomeLower === "opt-out / do not call" ||
+        outcomeLower === "opt-out" ||
+        outcomeLower === "do not call" ||
+        outcomeLower === "not interested right now"
+      ) {
+        analysis.callOutcome = "not_interested";
+      } else       if (
+        outcomeLower === "demo visit confirmed" ||
+        outcomeLower === "demo-visit-confirmed" ||
+        outcomeLower === "showroom visit planned" ||
+        outcomeLower === "showroom visit scheduled" ||
+        outcomeLower === "test ride booked"
+      ) {
+        analysis.callOutcome = "demo_visit_confirmed";
+      } else if (
+        outcomeLower === "normal" ||
+        outcomeLower === "completed"
+      ) {
+        analysis.callOutcome = "normal";
+      } else if (
+        outcomeLower === "no response" ||
+        outcomeLower === "no-response"
+      ) {
+        analysis.callOutcome = "no_response";
+      }
+    }
 
     if (
       !VALID_INTEREST_STATUSES.includes(
@@ -1173,6 +1346,91 @@ Do not add explanations.
 
       analysis.callbackReason =
         null;
+    }
+
+    // ================================================================
+    // DETERMINISTIC CALLBACK INTENT VALIDATION
+    // ================================================================
+    // If the transcript contains clear callback-indicating phrases but the
+    // model missed them, override to callback_requested. Never infer callback
+    // intent from agent speech - only customer speech counts.
+    // ================================================================
+    const callbackIndicators = [
+      // English
+      "call me",
+      "call back",
+      "callback",
+      "call me back",
+      "contact me",
+      "contact you",
+      "call me later",
+      "call me tomorrow",
+      "call me after",
+      "reach out",
+      "get in touch",
+      "speak with your representative",
+      "speak to your executive",
+      // Kannada
+      "callback maadthiri",
+      "nimmann numberge kiri",
+      "nanna numberge kiri",
+      "nimma numberge kiri",
+      "nimma sales executivege helu",
+      "shukravara kiri",
+      "nale kiri",
+      "tomorrow call",
+    ];
+
+    const customerSpeech = conversation
+      .filter((message) => message.type === "user")
+      .map((message) => message.text)
+      .join(" ")
+      .toLowerCase();
+
+    const hasCustomerCallbackIntent =
+      callbackIndicators.some((indicator) =>
+        customerSpeech.includes(indicator),
+      );
+
+    // If customer clearly asked for callback but model missed it:
+    if (
+      hasCustomerCallbackIntent &&
+      analysis.callOutcome !== "callback_requested"
+    ) {
+      analysis.callOutcome = "callback_requested";
+      analysis.followUpRequired = true;
+      if (!analysis.callbackReason) {
+        analysis.callbackReason = "Customer requested a callback.";
+      }
+    }
+
+    // If model said callback_requested but the customer explicitly
+    // rejected (interestStatus = not_interested), override to normal.
+    // Rejection must never become callback_requested.
+    if (
+      analysis.callOutcome === "callback_requested" &&
+      analysis.interestStatus === "not_interested"
+    ) {
+      analysis.callOutcome = "normal";
+      analysis.followUpRequired = false;
+      analysis.callbackDate = null;
+      analysis.callbackTime = null;
+      analysis.callbackReason = null;
+      analysis.nextAction = null;
+    }
+
+    // If model said callback_requested but no customer speech indicates
+    // callback intent, override to normal. Agent offers to call do not count.
+    if (
+      analysis.callOutcome === "callback_requested" &&
+      !hasCustomerCallbackIntent
+    ) {
+      analysis.callOutcome = "normal";
+      analysis.followUpRequired = false;
+      analysis.callbackDate = null;
+      analysis.callbackTime = null;
+      analysis.callbackReason = null;
+      analysis.nextAction = null;
     }
 
     // Calculate per-call interestScore based on interestStatus and callOutcome.

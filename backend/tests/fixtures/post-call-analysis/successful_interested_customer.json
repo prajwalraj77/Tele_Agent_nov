@@ -1,0 +1,32 @@
+{
+  "callId": "CALL_test_interested_004",
+  "customerId": "CUS_test_interested_004",
+  "phoneNumber": "+919999999994",
+  "direction": "inbound",
+  "source": "single",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "status": "success",
+  "analysis": {
+    "customerName": "Arjun Reddy",
+    "summary": "Customer asked detailed questions about Tejo EV battery capacity, charging time, and warranty. Compared with Ather 450X. Expressed strong interest but wants to see specs in person before deciding.",
+    "language": "English",
+    "interestStatus": "interested",
+    "callOutcome": "normal",
+    "followUpRequired": false,
+    "callbackDate": null,
+    "callbackTime": null,
+    "callbackReason": null,
+    "nextAction": null,
+    "interestScore": 75
+  },
+  "conversation": [
+    { "type": "user", "text": "What is the battery capacity of Tejo EV scooter?", "turnId": 1 },
+    { "type": "assistant", "text": "The battery capacity is 3 kWh, giving you up to 120 km range.", "turnId": 2 },
+    { "type": "user", "text": "How long does it take to charge? And how does it compare with Ather 450X?", "turnId": 3 },
+    { "type": "assistant", "text": "Full charge takes about 4 hours. Ather 450X has similar range but Tejo EV is priced lower.", "turnId": 4 },
+    { "type": "user", "text": "I want to see the specifications before making a decision.", "turnId": 5 }
+  ],
+  "conversationRate": 80,
+  "conversationSummary": "Customer Arjun Reddy asked about battery, charging, warranty, compared with Ather 450X. Interested but wants to see specs first."
+}

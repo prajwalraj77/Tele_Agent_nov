@@ -21,7 +21,12 @@ const {
 
 const {
   getCustomerContext,
+  findCustomerByPhone,
 } = require("../../services/customer/customerContext");
+
+const {
+  findOrCreateCustomerByPhoneNumber,
+} = require("../../services/customerService");
 
 const { finalizeCall } = require("../../services/call/callFinalizer");
 
@@ -93,17 +98,97 @@ function createExotelCallManager({
         const phoneNumber =
           existingCall?.phoneNumber || getExotelPhoneNumber(data, url);
 
-        const customerContext = phoneNumber
-          ? await getCustomerContext(phoneNumber)
-          : {
-              customerExists: false,
-              customerId: null,
-              customerName: null,
-              firstName: null,
-              previousSummary: null,
-              phoneNumber: null,
-              doNotCall: false,
-            };
+        // ----------------------------------------------------------
+        // INBOUND CUSTOMER CREATION / LINKING
+        // ----------------------------------------------------------
+        // For inbound calls with a valid phone number, find or create
+        // a Customer record so post-call analysis can be projected to
+        // the Customer document. Outbound calls pass their own customerId.
+        let customerId = null;
+        let customerName = null;
+        let firstName = null;
+        let previousSummary = null;
+        let customerExists = false;
+        let doNotCall = false;
+
+        if (phoneNumber) {
+          const customerContext = await getCustomerContext(phoneNumber);
+
+          if (customerContext.customerExists && customerContext.customerId) {
+            // Existing customer — reuse.
+            customerId = customerContext.customerId;
+            customerName = customerContext.customerName;
+            firstName = customerContext.firstName;
+            previousSummary = customerContext.previousSummary;
+            customerExists = true;
+            doNotCall = customerContext.doNotCall === true;
+          } else {
+            // New inbound caller — create a Customer record.
+            // Use findOrCreateCustomerByPhoneNumber to handle duplicate-key
+            // races safely (two concurrent inbound calls for the same new
+            // number: only one creates, the other retrieves).
+            if (!existingCall) {
+              try {
+                const result = await findOrCreateCustomerByPhoneNumber({
+                  phoneNumber,
+                  name: null,
+                  source: "call",
+                });
+
+                customerId = result.customer.customerId;
+                customerName = result.customer.name || null;
+                firstName = customerName
+                  ? customerName.trim().split(/\s+/)[0]
+                  : null;
+                previousSummary = null;
+                customerExists = true;
+                doNotCall = false;
+              } catch (createError) {
+                // Duplicate-key race: another request created the same
+                // customer. Retrieve it instead of failing.
+                const existingCustomer =
+                  await findCustomerByPhone(phoneNumber);
+
+                if (existingCustomer) {
+                  customerId = existingCustomer.customerId;
+                  customerName = existingCustomer.name || null;
+                  firstName = customerName
+                    ? customerName.trim().split(/\s+/)[0]
+                    : null;
+                  previousSummary =
+                    existingCustomer.conversationSummary ||
+                    existingCustomer.latestSummary ||
+                    null;
+                  customerExists = true;
+                  doNotCall = false;
+                } else {
+                  // Truly invalid/missing number — leave customerId null.
+                  console.warn(
+                    `Could not create or find customer for ${phoneNumber}:`,
+                    createError,
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        const customerContextForContext = {
+          customerExists,
+          customerId,
+          customerName,
+          firstName,
+          previousSummary,
+          conversationRate: null,
+          phoneNumber,
+          interestStatus: null,
+          interestScore: null,
+          doNotCall,
+          totalCalls: 0,
+          totalIncomingCalls: 0,
+          totalOutgoingCalls: 0,
+          customer: null,
+        };
 
         let call = existingCall;
 
@@ -113,9 +198,9 @@ function createExotelCallManager({
 
             externalCallSid: state.callSid,
 
-            customerId: customerContext.customerId,
+            customerId,
 
-            phoneNumber: customerContext.phoneNumber || phoneNumber || null,
+            phoneNumber: phoneNumber || null,
 
             direction: "inbound",
 
@@ -154,20 +239,20 @@ function createExotelCallManager({
         state.callContext = {
           callId: call.callId,
 
-          customerId: customerContext.customerId || call.customerId || null,
+          customerId: customerContextForContext.customerId || call.customerId || null,
 
-          customerName: customerContext.customerName || null,
+          customerName: customerContextForContext.customerName || null,
 
-          firstName: customerContext.firstName || null,
+          firstName: customerContextForContext.firstName || null,
 
-          previousSummary: customerContext.previousSummary || null,
+          previousSummary: customerContextForContext.previousSummary || null,
 
-          customerExists: Boolean(customerContext.customerExists),
+          customerExists: Boolean(customerContextForContext.customerExists),
 
           direction: call.direction,
 
           phoneNumber:
-            customerContext.phoneNumber ||
+            customerContextForContext.phoneNumber ||
             call.phoneNumber ||
             phoneNumber ||
             null,

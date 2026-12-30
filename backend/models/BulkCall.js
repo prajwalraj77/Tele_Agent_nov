@@ -50,6 +50,13 @@ const phoneNumberSchema =
         default: null,
       },
 
+      // When true, call telemetry completed but MongoDB persistence of
+      // the call record failed. Recipient requires reconciliation.
+      persistenceError: {
+        type: Boolean,
+        default: false,
+      },
+
       startedAt: {
         type: Date,
         default: null,
@@ -127,6 +134,15 @@ const bulkCallSchema =
         default: 0,
       },
 
+      // Number of recipients whose call telemetry completed but whose
+      // MongoDB call record could not be persisted. These recipients
+      // require manual reconciliation before the campaign can be
+      // considered fully reconciled.
+      persistenceFailedCount: {
+        type: Number,
+        default: 0,
+      },
+
       // ======================================================
       // CAMPAIGN STATUS
       // ======================================================
@@ -178,12 +194,10 @@ const bulkCallSchema =
           min: 60000,
         },
 
-        // Mandatory delay after successful MongoDB
-        // call finalization.
+        // No artificial delay between recipients after MongoDB persistence.
         gapBetweenCallsMs: {
           type: Number,
-          default: 20000,
-          min: 20000,
+          default: 0,
         },
       },
 

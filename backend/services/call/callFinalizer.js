@@ -229,7 +229,8 @@ async function finalizeCall({
 
   // ====================================================================
   // STEP 2: Run post-call analysis independently.
-  // On success: summaryStatus: "completed" + analysis results + customer update.
+  // On success: Call document gets analysis results first (durable),
+  //   then customer projection is attempted separately.
   // On failure: summaryStatus: "failed" + safe error metadata.
   // Telephony status is never reverted.
   // ====================================================================
@@ -255,24 +256,13 @@ async function finalizeCall({
           summaryStatus: "failed",
           analysisError: analysisError.message,
           analysisFailedAt: new Date(),
-          customerProjectionApplied: true,
+          customerProjectionApplied: false,
         },
       },
     );
   } else {
-    if (call.customerId && isOriginalOwner) {
-      const conversationSummary = analysis?.summary || "No conversation recorded.";
-      const conversationRate = analysis?.conversationRate || 0;
-
-      await updateCustomerAfterCall(
-        call.customerId,
-        analysis,
-        call,
-        conversationSummary,
-        conversationRate
-      );
-    }
-
+    // Persist Call document with analysis results FIRST — durable even if
+    // customer projection subsequently fails.
     await Call.updateOne(
       { callId },
       {
@@ -285,11 +275,47 @@ async function finalizeCall({
           followUpDate: analysis?.followUpDate,
           callbackReason: analysis?.callbackReason,
           nextAction: analysis?.nextAction,
+          // Persist provider/model/latency metadata for debugging.
+          analysisProvider: analysis?._provider,
+          analysisModel: analysis?._model,
+          analysisLatencyMs: analysis?._latencyMs,
           summaryStatus: "completed",
-          customerProjectionApplied: true,
+          customerProjectionApplied: false, // updated below if projection succeeds
         },
       },
     );
+
+    // Customer projection is separate from Call document persistence.
+    // A projection failure must not roll back analysis results.
+    let projectionApplied = false;
+    if (call.customerId && isOriginalOwner) {
+      try {
+        const conversationSummary = analysis?.summary || "No conversation recorded.";
+        const conversationRate = analysis?.conversationRate || 0;
+
+        await updateCustomerAfterCall(
+          call.customerId,
+          analysis,
+          call,
+          conversationSummary,
+          conversationRate
+        );
+        projectionApplied = true;
+      } catch (projectionError) {
+        console.error(
+          `Customer projection failed for call ${callId}:`,
+          projectionError,
+        );
+        // projectionApplied stays false; Call document still has analysis results.
+      }
+    }
+
+    if (projectionApplied) {
+      await Call.updateOne(
+        { callId },
+        { $set: { customerProjectionApplied: true } },
+      );
+    }
   }
 
   await CallIdempotencyLedger.updateOne(

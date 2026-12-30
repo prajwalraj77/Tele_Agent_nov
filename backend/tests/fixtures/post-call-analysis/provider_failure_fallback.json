@@ -1,0 +1,37 @@
+{
+  "callId": "CALL_test_fallback_007",
+  "customerId": "CUS_test_fallback_007",
+  "phoneNumber": "+919999999997",
+  "direction": "outbound",
+  "source": "bulk",
+  "bulkId": "BULK_test_campaign_007",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "status": "success_via_fallback",
+  "fallbackChain": [
+    { "provider": "gemini", "model": "gemini-3.8-flash", "status": "failed", "error": "HTTP 503 - Service unavailable", "retryable": true },
+    { "provider": "gemini", "model": "gemini-3.6-flash", "status": "failed", "error": "Request timed out after 15000ms", "retryable": true },
+    { "provider": "gemini", "model": "gemini-3.5-flash-lite", "status": "success", "elapsedMs": 2450 }
+  ],
+  "analysis": {
+    "customerName": "Lakshmi",
+    "summary": "Customer inquired about Tejo EV demo ride availability at the nearest showroom. Wanted to know timing and weekend slots.",
+    "language": "Kannada",
+    "interestStatus": "interested",
+    "callOutcome": "demo_visit_confirmed",
+    "followUpRequired": false,
+    "callbackDate": null,
+    "callbackTime": null,
+    "callbackReason": null,
+    "nextAction": null,
+    "interestScore": 90
+  },
+  "conversation": [
+    { "type": "user", "text": "Showroom nalli demo ride nidheera?", "turnId": 1 },
+    { "type": "assistant", "text": "Yes, demo rides are available at our showroom on weekends.", "turnId": 2 },
+    { "type": "user", "text": "Nanna shukravara bande hogona.", "turnId": 3 },
+    { "type": "assistant", "text": "Friday evening works. Please visit us between 4 PM and 6 PM.", "turnId": 4 }
+  ],
+  "conversationRate": 85,
+  "conversationSummary": "Customer Lakshmi confirmed demo visit at showroom."
+}

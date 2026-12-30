@@ -103,12 +103,97 @@ async function createGeminiLiveSession({
   let currentLanguage = "kn";
   let wasInterrupted = false;
 
-  // Greeting protection state: buffer customer audio while the initial
-  // Kannada greeting is being generated, so the model's first response
-  // is not interrupted by concurrent realtime audio input.
+  // Greeting protection: preserve customer audio until the initial
+  // Kannada greeting has completed and the buffered audio is flushed.
   let greetingInProgress = false;
   let greetingAudioBuffer = [];
-  const GREETING_BUFFER_MAX = 100; // ~2 seconds of 20ms audio frames
+  const GREETING_BUFFER_MAX = 100;
+  let greetingOverflowWarningActive = false;
+
+  // Flush in FIFO order. Keep greeting protection active until every
+  // queued chunk has been accepted by the Gemini session.
+  function flushGreetingAudio() {
+    if (closed || !session || !greetingInProgress) {
+      return;
+    }
+
+    while (greetingAudioBuffer.length > 0) {
+      const bufferedAudio = greetingAudioBuffer[0];
+
+      try {
+        session.sendRealtimeInput({
+          audio: {
+            data: bufferedAudio,
+            mimeType: "audio/pcm;rate=16000",
+          },
+        });
+
+        // Remove only after sendRealtimeInput succeeds. A successfully
+        // sent chunk is never retried, which prevents duplicate delivery.
+        greetingAudioBuffer.shift();
+      } catch (error) {
+        // Recoverable send failure: preserve the failed chunk and all
+        // later chunks in FIFO order. Do not allow new audio to bypass
+        // the queue. Do not treat a transient send error as terminal -
+        // calling onError here would close the session and destroy the
+        // preserved queue. The greeting flush timer (or the next
+        // turnComplete) retries the remaining chunks.
+        console.error(
+          "Failed to flush greeting audio; preserving queued audio:",
+          error,
+        );
+        return;
+      }
+    }
+
+    // Only now can incoming customer audio bypass the greeting queue.
+    // greetingInProgress is only cleared on turnComplete or session close,
+    // not when the buffer temporarily empties during an active greeting.
+    greetingOverflowWarningActive = false;
+
+    console.log(
+      `[GREETING] Buffered customer audio flushed successfully. callId=${callId} callSid=${callSid}`,
+    );
+  }
+
+  // Greeting timing metrics
+  // Buffer metrics
+  let greetingBufferBytes = 0;
+  let greetingMaxBufferedBytes = 0;
+  let greetingMaxBufferedDurationMs = 0;
+  let greetingAudioChunksBuffered = 0;
+  let greetingAudioChunksFlushed = 0;
+  let greetingAudioChunksDropped = 0;
+
+  // Flush state
+  let greetingFlushInProgress = false;
+  let greetingFlushTimer = null;
+
+  // Periodically flush buffered customer audio during active greeting so
+  // the 100-chunk buffer limit is not reached while the greeting plays.
+  function startGreetingFlushTimer() {
+    stopGreetingFlushTimer();
+    greetingFlushTimer = setInterval(() => {
+      flushGreetingAudio();
+    }, 500);
+  }
+
+  function stopGreetingFlushTimer() {
+    if (greetingFlushTimer) {
+      clearInterval(greetingFlushTimer);
+      greetingFlushTimer = null;
+    }
+  }
+
+  // Greeting timing metrics
+  // Buffer metrics
+
+  // Flush state
+
+  // Greeting timing metrics
+  // Buffer metrics
+
+  // Flush state
 
   // Language switch hysteresis: require multiple consistent detections
   // before switching away from Kannada, to avoid flipping on short or
@@ -174,21 +259,9 @@ async function createGeminiLiveSession({
     const detection = detectLanguage(customerText);
 
     if (detection.language && detection.language !== currentLanguage) {
-      if (detection.confidence === 'high') {
-        // Clear, unambiguous signal: switch immediately.
-        pendingLanguageSwitch = null;
-        languageSwitchConfirmations = 0;
-        console.log(
-          "[LANGUAGE SWITCH]",
-          `from=${currentLanguage}`,
-          `to=${detection.language}`,
-          `confidence=${detection.confidence}`,
-          `evidence=${JSON.stringify(detection.evidence)}`,
-        );
-        currentLanguage = detection.language;
-      } else if (detection.confidence === 'medium') {
-        // Require multiple consistent medium-confidence detections before
-        // switching, to avoid flipping on short or ambiguous utterances.
+      // Require multiple consistent detections before switching,
+      // to avoid flipping on short or ambiguous utterances.
+      if (detection.confidence === "high" || detection.confidence === "medium") {
         if (pendingLanguageSwitch === detection.language) {
           languageSwitchConfirmations += 1;
         } else {
@@ -197,8 +270,7 @@ async function createGeminiLiveSession({
         }
 
         if (
-          languageSwitchConfirmations >=
-          LANGUAGE_SWITCH_CONFIRMATIONS_REQUIRED
+          languageSwitchConfirmations >= LANGUAGE_SWITCH_CONFIRMATIONS_REQUIRED
         ) {
           console.log(
             "[LANGUAGE SWITCH]",
@@ -705,28 +777,19 @@ async function createGeminiLiveSession({
               onResponseComplete?.();
             }
 
-            // Flush buffered customer audio after the initial greeting
-            // completes, even if no model parts were received. This ensures
-            // buffered audio is released even if the greeting produces no
-            // modelParts (responseActive never became true).
+            // Flush customer audio only after the greeting turn completes.
+            // Also retries any queued audio preserved after a previous
+            // synchronous send failure. greetingInProgress stays true while
+            // chunks remain undelivered so the periodic flush timer can
+            // retry them; it is only cleared when the queue is fully drained.
             if (greetingInProgress && !closed) {
-              greetingInProgress = false;
-              while (greetingAudioBuffer.length > 0) {
-                const bufferedAudio = greetingAudioBuffer.shift();
-                try {
-                  session.sendRealtimeInput({
-                    audio: {
-                      data: bufferedAudio,
-                      mimeType: "audio/pcm;rate=16000",
-                    },
-                  });
-                } catch (error) {
-                  console.error(
-                    "Failed to send buffered greeting audio:",
-                    error,
-                  );
-                  break;
-                }
+              flushGreetingAudio();
+              if (greetingAudioBuffer.length === 0) {
+                stopGreetingFlushTimer();
+                greetingInProgress = false;
+                console.log(
+                  `[GREETING] Greeting audio queue drained. callId=${callId} callSid=${callSid}`,
+                );
               }
             }
           }
@@ -745,8 +808,16 @@ async function createGeminiLiveSession({
               closed = true;
               opened = false;
               responseActive = false;
+              stopGreetingFlushTimer();
               greetingInProgress = false;
+
+              if (greetingAudioBuffer.length > 0) {
+                console.error(
+                  `[GREETING] Session error with ${greetingAudioBuffer.length} undelivered greeting audio chunks. callId=${callId} callSid=${callSid}`,
+                );
+              }
               greetingAudioBuffer = [];
+              greetingOverflowWarningActive = false;
 
               // Finalize pending transcripts as incomplete
               finalizeTranscripts();
@@ -777,8 +848,16 @@ async function createGeminiLiveSession({
           opened = false;
 
           responseActive = false;
+          stopGreetingFlushTimer();
           greetingInProgress = false;
+
+          if (greetingAudioBuffer.length > 0) {
+            console.error(
+              `[GREETING] Session closed with ${greetingAudioBuffer.length} undelivered greeting audio chunks. callId=${callId} callSid=${callSid}`,
+            );
+          }
           greetingAudioBuffer = [];
+          greetingOverflowWarningActive = false;
 
           // Mark session as closed to prevent any further transcript processing
           closed = true;
@@ -835,7 +914,9 @@ async function createGeminiLiveSession({
       throw new Error("Gemini session closed during initialization.");
     }
 
-        console.log(`[TIMING] gemini_session_ready ${Date.now()} callId=${callId} callSid=${callSid}`);
+    console.log(
+      `[TIMING] gemini_session_ready ${Date.now()} callId=${callId} callSid=${callSid}`,
+    );
 
     return {
       sendAudio(base64Audio) {
@@ -843,18 +924,21 @@ async function createGeminiLiveSession({
           return;
         }
 
-        // Buffer customer audio while the initial greeting is being
-        // generated, so Gemini VAD does not interrupt the greeting.
-        if (greetingInProgress) {
+        // Queue customer audio while the greeting is active or while
+        // previously queued audio is waiting to be flushed.
+        if (greetingInProgress || greetingAudioBuffer.length > 0) {
           if (greetingAudioBuffer.length >= GREETING_BUFFER_MAX) {
-            // Buffer full: refuse this chunk rather than dropping the
-            // oldest, which would corrupt utterance onset. Log once per
-            // overflow condition so diagnostics are visible but not noisy.
-            console.warn(
-              "Greeting audio buffer full; dropping incoming chunk.",
-            );
+            if (!greetingOverflowWarningActive) {
+              greetingOverflowWarningActive = true;
+
+              console.warn(
+                `[GREETING] Audio buffer limit reached (${GREETING_BUFFER_MAX}). Dropping incoming audio chunks until space is available. callId=${callId} callSid=${callSid}`,
+              );
+            }
+
             return;
           }
+
           greetingAudioBuffer.push(base64Audio);
           return;
         }
@@ -868,7 +952,6 @@ async function createGeminiLiveSession({
           });
         } catch (error) {
           console.error("Failed to send audio to Gemini:", error);
-
           onError?.(error);
         }
       },
@@ -894,15 +977,24 @@ async function createGeminiLiveSession({
           return;
         }
 
+        // Activate greeting protection before submitting the greeting.
+        greetingInProgress = true;
+        greetingOverflowWarningActive = false;
+
         try {
           session.sendClientContent(params);
 
-          // Mark greeting as in progress so customer audio is buffered
-          // until the model's first response completes.
-          greetingInProgress = true;
+          // Periodically flush buffered customer audio during active greeting
+          // so the 100-chunk limit is not reached while the greeting plays.
+          startGreetingFlushTimer();
         } catch (error) {
-          console.error("Failed to send client content to Gemini:", error);
+          // The greeting was not accepted. Restore normal audio handling.
+          stopGreetingFlushTimer();
+          greetingInProgress = false;
+          greetingAudioBuffer = [];
+          greetingOverflowWarningActive = false;
 
+          console.error("Failed to send client content to Gemini:", error);
           onError?.(error);
         }
       },
@@ -926,8 +1018,16 @@ async function createGeminiLiveSession({
 
         responseActive = false;
 
+        stopGreetingFlushTimer();
         greetingInProgress = false;
+
+        if (greetingAudioBuffer.length > 0) {
+          console.error(
+            `[GREETING] Session closed with ${greetingAudioBuffer.length} undelivered greeting audio chunks. callId=${callId} callSid=${callSid}`,
+          );
+        }
         greetingAudioBuffer = [];
+        greetingOverflowWarningActive = false;
 
         // Finalize any pending transcripts
         finalizeTranscripts();

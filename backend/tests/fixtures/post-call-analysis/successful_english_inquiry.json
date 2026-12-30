@@ -1,0 +1,32 @@
+{
+  "callId": "CALL_test_english_inquiry_002",
+  "customerId": "CUS_test_english_002",
+  "phoneNumber": "+919999999992",
+  "direction": "inbound",
+  "source": "single",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "status": "success",
+  "analysis": {
+    "customerName": "Priya Sharma",
+    "summary": "Customer called to inquire about Tejo EV showroom locations in Bangalore. Asked about available variants and financing options. Did not request a callback or demo visit.",
+    "language": "English",
+    "interestStatus": "interested",
+    "callOutcome": "normal",
+    "followUpRequired": false,
+    "callbackDate": null,
+    "callbackTime": null,
+    "callbackReason": null,
+    "nextAction": null,
+    "interestScore": 70
+  },
+  "conversation": [
+    { "type": "user", "text": "Hi, I want to know where your Bangalore showroom is located.", "turnId": 1 },
+    { "type": "assistant", "text": "Our Bangalore showroom is on MG Road. We're open from 10 AM to 7 PM.", "turnId": 2 },
+    { "type": "user", "text": "Do you have financing options available?", "turnId": 3 },
+    { "type": "assistant", "text": "Yes, we offer EMI financing through partner banks. Would you like details?", "turnId": 4 },
+    { "type": "user", "text": "No thanks, I'll visit the showroom directly.", "turnId": 5 }
+  ],
+  "conversationRate": 60,
+  "conversationSummary": "Customer Priya Sharma inquired about Bangalore showroom location and financing options. No callback requested."
+}

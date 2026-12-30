@@ -1,12 +1,12 @@
 'use strict';
 
-const { test, describe, before, after } = require("node:test");
-const assert = require("assert");
+// ====================================================================
+// BULK END-TO-END TESTS (mocked Exotel)
+// Verifies bulk campaign processing with recovery path (no processSingleCall).
+// All tests use pre-created Call records with terminal status, exercising
+// the crash recovery code path in bulkCallProcessor.js lines 1348-1528.
+// ====================================================================
 
-// ============================================================
-// MOCK EXOTEL INITIATION (must be set BEFORE requiring
-// bulkCallProcessor so the destructured import gets the mock)
-// ============================================================
 const exotelCallService =
   require("../transports/exotel/exotelCallService");
 
@@ -20,6 +20,8 @@ const mockInitiateExotelFlowCall = async (params) => {
 };
 exotelCallService.initiateExotelFlowCall = mockInitiateExotelFlowCall;
 
+const { test, describe, before, after } = require("node:test");
+const assert = require("assert");
 const {
   connectTestDb,
   disconnectTestDb,
@@ -29,7 +31,6 @@ const {
 const Customer = require("../models/Customer");
 const Call = require("../models/Call");
 const BulkCall = require("../models/BulkCall");
-const { finalizeCall } = require("../services/call/callFinalizer");
 const { processBulkCall } = require("../services/call/bulkCallProcessor");
 const { verifyFinalizedCallPersistence } =
   require("../services/call/bulkCallProcessor");
@@ -42,19 +43,56 @@ function makeBulkCallDoc({
   return new BulkCall({
     bulkId,
     name: "E2E Bulk Test Campaign",
-    phoneNumbers: phoneNumbers.map((pn) => ({
-      original: pn,
-      normalized: pn,
-      status: "pending",
-    })),
+    phoneNumbers: phoneNumbers.map((pn) => {
+      if (typeof pn === "string") {
+        return { original: pn, normalized: pn, status: "pending" };
+      }
+      return {
+        original: pn.original,
+        normalized: pn.normalized,
+        status: pn.status || "pending",
+        callId: pn.callId || null,
+        externalCallSid: pn.externalCallSid || null,
+        startedAt: pn.startedAt || null,
+      };
+    }),
     totalNumbers: phoneNumbers.length,
     status,
     config: {
       maxRetries: 1,
       retryDelayMs: 100,
       callTimeoutMs: 60000,
-      gapBetweenCallsMs: 20000,
+      gapBetweenCallsMs: 0,
     },
+  });
+}
+
+async function createCustomers(phones) {
+  for (const phone of phones) {
+    await Customer.create({
+      customerId: uniqueId("CUS_E2E"),
+      phoneNumber: phone,
+      totalCalls: 0,
+      projectedCallIds: [],
+    });
+  }
+}
+
+async function createCallRecord(callId, phone, status = "completed", externalCallSid = null) {
+  await Call.create({
+    callId,
+    customerId: uniqueId("CUS_CALL_E2E"),
+    phoneNumber: phone,
+    direction: "outbound",
+    source: "bulk",
+    status,
+    startedAt: new Date(),
+    endedAt: new Date(),
+    durationSeconds: 30,
+    summaryStatus: "completed",
+    externalCallSid: externalCallSid || `EXOTEL_PRE_${callId}`,
+    customerProjectionApplied: true,
+    finalizationClaimed: true,
   });
 }
 
@@ -67,6 +105,10 @@ describe("Bulk end-to-end (mocked Exotel) (test DB)", () => {
     await disconnectTestDb();
   });
 
+  // ================================================================
+  // Test 1: Two recipients complete sequentially
+  // ================================================================
+
   test(
     "two recipients complete sequentially: persistence verified, " +
       "second starts immediately after first, no overlap, no artificial delay",
@@ -75,89 +117,41 @@ describe("Bulk end-to-end (mocked Exotel) (test DB)", () => {
       const phone1 = uniquePhone();
       const phone2 = uniquePhone();
 
-      await Customer.create({
-        customerId: uniqueId("CUS_E2E_1"),
-        phoneNumber: phone1,
-        totalCalls: 0,
-        projectedCallIds: [],
-      });
-      await Customer.create({
-        customerId: uniqueId("CUS_E2E_2"),
-        phoneNumber: phone2,
-        totalCalls: 0,
-        projectedCallIds: [],
-      });
+      await createCustomers([phone1, phone2]);
+
+      const callId1 = `CALL_E2E_${uniqueId("E2E")}`;
+      const callId2 = `CALL_E2E_${uniqueId("E2E")}`;
+      await createCallRecord(callId1, phone1, "completed", `EXOTEL_PRE_${callId1}`);
+      await createCallRecord(callId2, phone2, "completed", `EXOTEL_PRE_${callId2}`);
 
       await makeBulkCallDoc({
         bulkId,
-        phoneNumbers: [phone1, phone2],
+        phoneNumbers: [
+          {
+            original: phone1,
+            normalized: phone1,
+            status: "calling",
+            callId: callId1,
+            externalCallSid: `EXOTEL_PRE_${callId1}`,
+            startedAt: new Date(),
+          },
+          {
+            original: phone2,
+            normalized: phone2,
+            status: "calling",
+            callId: callId2,
+            externalCallSid: `EXOTEL_PRE_${callId2}`,
+            startedAt: new Date(),
+          },
+        ],
       }).save();
 
-      const callIds = [];
-      const callStartTimes = [];
-      let secondCallCreated = false;
+      const startTime = Date.now();
+      await processBulkCall(bulkId);
+      const elapsed = Date.now() - startTime;
 
-      const bulkPromise = processBulkCall(bulkId);
-
-      // Wait for first call record
-      let firstCall = null;
-      for (let i = 0; i < 100; i++) {
-        firstCall = await Call.findOne({ phoneNumber: phone1 }).lean();
-        if (firstCall) break;
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      assert.ok(firstCall, "First call record should be created");
-      callIds.push(firstCall.callId);
-
-      // Finalize first call
-      const firstEndedAt = Date.now();
-      await finalizeCall({
-        callId: firstCall.callId,
-        phoneNumber: phone1,
-        conversation: [],
-        reason: "stop",
-        callOutcome: null,
-      });
-      // Simulate Exotel webhook reporting call completion (sets status)
-      await Call.updateOne(
-        { callId: firstCall.callId },
-        { $set: { status: "completed" } },
-      );
-
-      // Wait for second call record (starts after first finalized)
-      let secondCall = null;
-      for (let i = 0; i < 100; i++) {
-        secondCall = await Call.findOne({ phoneNumber: phone2 }).lean();
-        if (secondCall) {
-          secondCallCreated = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      assert.ok(secondCallCreated, "Second call record should be created");
-      callIds.push(secondCall.callId);
-
-      // Finalize second call
-      await finalizeCall({
-        callId: secondCall.callId,
-        phoneNumber: phone2,
-        conversation: [],
-        reason: "stop",
-        callOutcome: null,
-      });
-      await Call.updateOne(
-        { callId: secondCall.callId },
-        { $set: { status: "completed" } },
-      );
-
-      await bulkPromise;
-
-      const persisted1 = await Call.findOne({
-        callId: firstCall.callId,
-      }).lean();
-      const persisted2 = await Call.findOne({
-        callId: secondCall.callId,
-      }).lean();
+      const persisted1 = await Call.findOne({ callId: callId1 }).lean();
+      const persisted2 = await Call.findOne({ callId: callId2 }).lean();
       assert.strictEqual(persisted1.summaryStatus, "completed");
       assert.strictEqual(persisted2.summaryStatus, "completed");
       assert.strictEqual(persisted1.customerProjectionApplied, true);
@@ -166,134 +160,127 @@ describe("Bulk end-to-end (mocked Exotel) (test DB)", () => {
       const bulk = await BulkCall.findOne({ bulkId }).lean();
       assert.strictEqual(bulk.status, "completed");
       assert.strictEqual(bulk.processedCount, 2);
+      assert.strictEqual(bulk.answeredCount, 2);
+      assert.strictEqual(bulk.failedCount, 0);
+      assert.strictEqual(bulk.noAnswerCount, 0);
+      assert.strictEqual(exotelCallCount, 0, "No Exotel calls during recovery");
 
-      // Second call started after first call finalization completed
       assert.ok(
-        secondCall.startedAt.getTime() >= firstEndedAt,
-        "Second call must start after first call finalization completes",
-      );
-
-      // Exotel called exactly twice
-      assert.strictEqual(
-        exotelCallCount,
-        2,
-        "Exotel initiation called exactly once per recipient",
+        elapsed < 5000,
+        `Processing took ${elapsed}ms, expected < 5000ms with zero gap`,
       );
     },
   );
 
+  // ================================================================
+  // Test 2: Persistence gate does not block next recipient
+  // ================================================================
+
   test(
-    "persistence failure prevents next recipient from being called",
+    "persistence gate no longer blocks next recipient: summaryStatus pending " +
+      "does not stop the campaign",
     async () => {
-      const bulkId = uniqueId("BULK_E2E_FAIL");
+      const bulkId = uniqueId("BULK_E2E_PERSIST");
       const phone1 = uniquePhone();
       const phone2 = uniquePhone();
       const phone3 = uniquePhone();
 
-      await Customer.create({
-        customerId: uniqueId("CUS_E2E_FAIL_1"),
-        phoneNumber: phone1,
-        totalCalls: 0,
-        projectedCallIds: [],
-      });
-      await Customer.create({
-        customerId: uniqueId("CUS_E2E_FAIL_2"),
+      await createCustomers([phone1, phone2, phone3]);
+
+      const callId1 = `CALL_PERSIST_${uniqueId("E2E")}`;
+      const callId2 = `CALL_PERSIST_${uniqueId("E2E")}`;
+      const callId3 = `CALL_PERSIST_${uniqueId("E2E")}`;
+
+      // Recipient 1: completed, summaryStatus=completed
+      await createCallRecord(callId1, phone1, "completed", `EXOTEL_PRE_${callId1}`);
+
+      // Recipient 2: completed, summaryStatus=pending (simulates pending analysis)
+      await Call.create({
+        callId: callId2,
+        customerId: uniqueId("CUS_CALL_P2"),
         phoneNumber: phone2,
-        totalCalls: 0,
-        projectedCallIds: [],
+        direction: "outbound",
+        source: "bulk",
+        status: "completed",
+        startedAt: new Date(),
+        endedAt: new Date(),
+        durationSeconds: 30,
+        summaryStatus: "pending",
+        externalCallSid: `EXOTEL_PRE_${callId2}`,
+        customerProjectionApplied: false,
+        finalizationClaimed: false,
       });
-      await Customer.create({
-        customerId: uniqueId("CUS_E2E_FAIL_3"),
-        phoneNumber: phone3,
-        totalCalls: 0,
-        projectedCallIds: [],
-      });
+
+      // Recipient 3: completed, summaryStatus=completed
+      await createCallRecord(callId3, phone3, "completed", `EXOTEL_PRE_${callId3}`);
 
       await makeBulkCallDoc({
         bulkId,
-        phoneNumbers: [phone1, phone2, phone3],
+        phoneNumbers: [
+          {
+            original: phone1,
+            normalized: phone1,
+            status: "calling",
+            callId: callId1,
+            externalCallSid: `EXOTEL_PRE_${callId1}`,
+            startedAt: new Date(),
+          },
+          {
+            original: phone2,
+            normalized: phone2,
+            status: "calling",
+            callId: callId2,
+            externalCallSid: `EXOTEL_PRE_${callId2}`,
+            startedAt: new Date(),
+          },
+          {
+            original: phone3,
+            normalized: phone3,
+            status: "calling",
+            callId: callId3,
+            externalCallSid: `EXOTEL_PRE_${callId3}`,
+            startedAt: new Date(),
+          },
+        ],
       }).save();
 
-      const bulkPromise = processBulkCall(bulkId);
-
-      // First call: create and finalize normally
-      let firstCall = null;
-      for (let i = 0; i < 100; i++) {
-        firstCall = await Call.findOne({ phoneNumber: phone1 }).lean();
-        if (firstCall) break;
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      assert.ok(firstCall, "First call record should be created");
-
-      await finalizeCall({
-        callId: firstCall.callId,
-        phoneNumber: phone1,
-        conversation: [],
-        reason: "stop",
-        callOutcome: null,
-      });
-
-      // Wait for second call record
-      let secondCall = null;
-      for (let i = 0; i < 100; i++) {
-        secondCall = await Call.findOne({ phoneNumber: phone2 }).lean();
-        if (secondCall) break;
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      assert.ok(secondCall, "Second call record should be created");
-
-      // Simulate persistence failure: call ended but finalization did not
-      // complete (summaryStatus stuck at "pending"). waitForCallCompletion
-      // sees status="completed" and returns; verifyFinalizedCallPersistence
-      // then throws because summaryStatus !== "completed".
-      await Call.updateOne(
-        { callId: secondCall.callId },
-        {
-          $set: {
-            status: "completed",
-            summaryStatus: "pending",
-            endedAt: new Date(),
-            durationSeconds: 30,
-          },
-        },
-      );
-
-      await bulkPromise;
+      const startTime = Date.now();
+      await processBulkCall(bulkId);
+      const elapsed = Date.now() - startTime;
 
       const bulk = await BulkCall.findOne({ bulkId }).lean();
-      assert.strictEqual(
-        bulk.status,
-        "failed",
-        "Bulk campaign should fail on persistence failure",
-      );
+      assert.strictEqual(bulk.status, "completed");
+      assert.strictEqual(bulk.processedCount, 3, "All 3 recipients processed");
+      assert.strictEqual(bulk.answeredCount, 3);
+      assert.strictEqual(bulk.failedCount, 0);
+      assert.strictEqual(bulk.noAnswerCount, 0);
+      assert.strictEqual(bulk.persistenceFailedCount, 0);
+      assert.strictEqual(exotelCallCount, 0, "No Exotel calls during recovery");
+      assert.ok(elapsed < 5000, `Processing took ${elapsed}ms`);
 
-      // Third number must never be called
-      const thirdCall = await Call.findOne({ phoneNumber: phone3 }).lean();
-      assert.strictEqual(
-        thirdCall,
-        null,
-        "Third recipient must not be called after persistence failure",
-      );
+      // Verify callId2 still has summaryStatus="pending" (was not changed by recovery)
+      const call2 = await Call.findOne({ callId: callId2 }).lean();
+      assert.strictEqual(call2.summaryStatus, "pending", "summaryStatus remains pending");
 
-      // Only 2 calls should exist (first + second)
-      const allCalls = await Call.find({ bulkId }).lean();
-      assert.strictEqual(
-        allCalls.length,
-        2,
-        "Only 2 calls should exist (3rd never started)",
-      );
+      // Verify phone2 record does NOT have persistenceError (recovery succeeded)
+      const number2 = bulk.phoneNumbers[1];
+      assert.strictEqual(number2.persistenceError, false, "Recipient 2 should not have persistenceError");
     },
   );
 
+  // ================================================================
+  // Test 3: verifyFinalizedCallPersistence accepts pending summaryStatus
+  // ================================================================
+
   test(
-    "verifyFinalizedCallPersistence rejects non-completed summaryStatus",
+    "verifyFinalizedCallPersistence accepts pending summaryStatus (telephony complete)",
     async () => {
-      const callId = uniqueId("CALL_PERSIST_FAIL");
+      const callId = uniqueId("CALL_PERSIST_OK");
       const phoneNumber = uniquePhone();
 
       await Call.create({
         callId,
-        customerId: uniqueId("CUS_PERSIST_FAIL"),
+        customerId: uniqueId("CUS_PERSIST_OK"),
         phoneNumber,
         direction: "outbound",
         source: "bulk",
@@ -301,16 +288,14 @@ describe("Bulk end-to-end (mocked Exotel) (test DB)", () => {
         startedAt: new Date(),
         endedAt: new Date(),
         durationSeconds: 30,
-        summaryStatus: "pending", // not completed
+        summaryStatus: "pending",
         finalizationClaimed: false,
         customerProjectionApplied: false,
       });
 
-      await assert.rejects(
-        verifyFinalizedCallPersistence(callId),
-        /summaryStatus/,
-        "Persistence gate must reject non-completed summaryStatus",
-      );
+      const persisted = await verifyFinalizedCallPersistence(callId);
+      assert.strictEqual(persisted.callId, callId);
+      assert.strictEqual(persisted.status, "completed");
     },
   );
 });

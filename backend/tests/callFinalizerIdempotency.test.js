@@ -1,11 +1,13 @@
 'use strict';
 
-const { test, describe, before, after } = require("node:test");
+const mongoose = require("mongoose");
+const { test, describe, before, after, afterEach } = require("node:test");
 const assert = require("assert");
 
-const { connectTestDb, disconnectTestDb, uniqueId, uniquePhone } = require("./testDbHelper");
+const { connectSuiteDb, disconnectTestDb, uniqueId, uniquePhone } = require("./testDbHelper");
 const Customer = require("../models/Customer");
 const Call = require("../models/Call");
+const CallIdempotencyLedger = require("../models/CallIdempotencyLedger");
 const { finalizeCall } = require("../services/call/callFinalizer");
 
 function makeCallDoc({ callId, customerId, phoneNumber, endedAt, startedAt }) {
@@ -27,11 +29,23 @@ function makeCallDoc({ callId, customerId, phoneNumber, endedAt, startedAt }) {
 
 describe("Call finalizer idempotency (test DB)", () => {
   before(async () => {
-    await connectTestDb();
+    await connectSuiteDb("finalizer");
+    await Customer.deleteMany({});
+    await Call.deleteMany({});
+    await CallIdempotencyLedger.deleteMany({});
   });
 
   after(async () => {
+    await Customer.deleteMany({});
+    await Call.deleteMany({});
+    await CallIdempotencyLedger.deleteMany({});
     await disconnectTestDb();
+  });
+
+  afterEach(async () => {
+    await Customer.deleteMany({});
+    await Call.deleteMany({});
+    await CallIdempotencyLedger.deleteMany({});
   });
 
   test("finalizeCall twice for same callId increments customer counters exactly once", async () => {

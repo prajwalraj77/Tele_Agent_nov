@@ -37,6 +37,11 @@ class GoogleGenAI {
               ...params,
               timestamp: Date.now(),
             });
+            if (global.__greetingSendRealtimeInputError) {
+              const error = global.__greetingSendRealtimeInputError;
+              global.__greetingSendRealtimeInputError = null;
+              throw error;
+            }
           },
           close: () => {},
         };
@@ -122,6 +127,7 @@ function resetMocks() {
   global.__greetingConnectConfig = null;
   global.__greetingSendClientContentCalls = [];
   global.__greetingSendRealtimeInputCalls = [];
+  global.__greetingSendRealtimeInputError = null;
 }
 
 // ------------------------------------------------------------------
@@ -839,6 +845,235 @@ describe("Greeting Runtime - Controlled Verification", () => {
 
     // Session should still be usable
     assert.strictEqual(session.isOpen(), true);
+  });
+
+  // ================================================================
+  // T27 — Case 3: audio arriving during a flush cannot bypass the queue
+  // ================================================================
+
+  test("T27: audio arriving during an active flush is queued, not sent directly", async () => {
+    const session = await createGeminiLiveSession(baseSessionOptions);
+
+    session.sendClientContent({
+      turns: [{ role: "user", parts: [{ text: "greeting" }] }],
+      turnComplete: true,
+    });
+
+    session.sendAudio("buf-a");
+    session.sendAudio("buf-b");
+
+    const config = getConnectConfig();
+
+    // First flush send throws -> flush stops mid-queue, greetingInProgress stays true.
+    // The mock records the call before throwing, so 1 failed call is present.
+    global.__greetingSendRealtimeInputError = new Error("flush failure");
+    config.callbacks.onmessage({
+      serverContent: {
+        modelTurn: { parts: [{ text: "response" }] },
+        turnComplete: true,
+      },
+    });
+
+    const failedCalls = getSendRealtimeInputCalls();
+    assert.strictEqual(
+      failedCalls.length,
+      1,
+      "Failed flush records the failed send",
+    );
+    assert.strictEqual(failedCalls[0].audio.data, "buf-a");
+
+    // New audio arrives while greetingInProgress is still true -> buffered, not bypassed.
+    // Call count must not grow.
+    session.sendAudio("new-during-flush");
+    assert.strictEqual(
+      getSendRealtimeInputCalls().length,
+      1,
+      "Audio during an active flush must not bypass the queue",
+    );
+
+    // Now the queue drains successfully in FIFO order (cases 3 + 5).
+    global.__greetingSendRealtimeInputError = null;
+    config.callbacks.onmessage({
+      serverContent: {
+        modelTurn: { parts: [{ text: "response 2" }] },
+        turnComplete: true,
+      },
+    });
+
+    const calls = getSendRealtimeInputCalls();
+    assert.strictEqual(
+      calls.length,
+      4,
+      "Failed send retried plus the two preserved chunks plus the late chunk",
+    );
+    // calls[0] is the earlier failed attempt; the retry starts at calls[1].
+    assert.strictEqual(calls[1].audio.data, "buf-a");
+    assert.strictEqual(calls[2].audio.data, "buf-b");
+    assert.strictEqual(calls[3].audio.data, "new-during-flush");
+  });
+
+  // ================================================================
+  // T28 — Case 4: a throwing send preserves the failed chunk and rest
+  // ================================================================
+
+  test("T28: throwing send preserves failed chunk and all remaining chunks", async () => {
+    const session = await createGeminiLiveSession(baseSessionOptions);
+
+    session.sendClientContent({
+      turns: [{ role: "user", parts: [{ text: "greeting" }] }],
+      turnComplete: true,
+    });
+
+    session.sendAudio("buf-a");
+    session.sendAudio("buf-b");
+    session.sendAudio("buf-c");
+
+    const config = getConnectConfig();
+    global.__greetingSendRealtimeInputError = new Error("send failure");
+
+    config.callbacks.onmessage({
+      serverContent: {
+        modelTurn: { parts: [{ text: "response" }] },
+        turnComplete: true,
+      },
+    });
+
+    // First chunk threw and was recorded; nothing was removed or further sent.
+    // All 3 chunks remain queued (greetingInProgress still true).
+    const calls = getSendRealtimeInputCalls();
+    assert.strictEqual(
+      calls.length,
+      1,
+      "Only the failed send was recorded; nothing removed from queue",
+    );
+    assert.strictEqual(calls[0].audio.data, "buf-a");
+  });
+
+  // ================================================================
+  // T29 — Case 5: a later turnComplete retries the preserved queue FIFO
+  // ================================================================
+
+  test("T29: later turnComplete retries the preserved queue in FIFO order", async () => {
+    const session = await createGeminiLiveSession(baseSessionOptions);
+
+    session.sendClientContent({
+      turns: [{ role: "user", parts: [{ text: "greeting" }] }],
+      turnComplete: true,
+    });
+
+    session.sendAudio("buf-a");
+    session.sendAudio("buf-b");
+    session.sendAudio("buf-c");
+
+    const config = getConnectConfig();
+
+    // First attempt fails
+    global.__greetingSendRealtimeInputError = new Error("send failure");
+    config.callbacks.onmessage({
+      serverContent: {
+        modelTurn: { parts: [{ text: "response" }] },
+        turnComplete: true,
+      },
+    });
+
+    // Retry with a working send
+    global.__greetingSendRealtimeInputError = null;
+    config.callbacks.onmessage({
+      serverContent: {
+        modelTurn: { parts: [{ text: "response 2" }] },
+        turnComplete: true,
+      },
+    });
+
+    const calls = getSendRealtimeInputCalls();
+    // calls[0] is the earlier failed attempt; the retry flushes a, b, c.
+    assert.strictEqual(
+      calls.length,
+      4,
+      "Failed send plus all 3 preserved chunks flushed",
+    );
+    assert.strictEqual(calls[1].audio.data, "buf-a");
+    assert.strictEqual(calls[2].audio.data, "buf-b");
+    assert.strictEqual(calls[3].audio.data, "buf-c");
+  });
+
+  // ================================================================
+  // T30 — Case 6: buffer overflow logs only once until drained
+  // ================================================================
+
+  test("T30: overflow warning logs once until the buffer is drained", async () => {
+    const session = await createGeminiLiveSession(baseSessionOptions);
+
+    session.sendClientContent({
+      turns: [{ role: "user", parts: [{ text: "greeting" }] }],
+      turnComplete: true,
+    });
+
+    const warnCalls = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnCalls.push(args);
+
+    try {
+      // Fill the buffer to the limit (100 chunks). No warning while filling.
+      for (let i = 0; i < 100; i += 1) {
+        session.sendAudio(`fill-${i}`);
+      }
+      assert.strictEqual(
+        warnCalls.length,
+        0,
+        "No warning while filling up to the limit",
+      );
+
+      // Further chunks overflow: warning must be logged exactly once
+      session.sendAudio("overflow-1");
+      session.sendAudio("overflow-2");
+      session.sendAudio("overflow-3");
+      assert.strictEqual(
+        warnCalls.length,
+        1,
+        "Overflow warning must log only once",
+      );
+
+      // Drain the buffer: only the 100 filled chunks are flushed.
+      const config = getConnectConfig();
+      config.callbacks.onmessage({
+        serverContent: {
+          modelTurn: { parts: [{ text: "response" }] },
+          turnComplete: true,
+        },
+      });
+
+      const calls = getSendRealtimeInputCalls();
+      assert.strictEqual(
+        calls.length,
+        100,
+        "Only the 100 buffered chunks are flushed",
+      );
+
+      // Re-arm greeting protection so new audio is buffered again; the
+      // overflow flag was reset by the successful drain.
+      session.sendClientContent({
+        turns: [{ role: "user", parts: [{ text: "greeting again" }] }],
+        turnComplete: true,
+      });
+
+      for (let i = 0; i < 100; i += 1) {
+        session.sendAudio(`refill-${i}`);
+      }
+      assert.strictEqual(
+        warnCalls.length,
+        1,
+        "No new warning while refilling up to the limit",
+      );
+      session.sendAudio("overflow-again");
+      assert.strictEqual(
+        warnCalls.length,
+        2,
+        "Overflow warning must log again after a successful drain",
+      );
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 });
 

@@ -57,6 +57,7 @@ export function CallTable({ calls, loading, emptyMessage = 'No calls found' }) {
               <th className="w-28">Status</th>
               <th className="w-24">Duration</th>
               <th className="w-32">Outcome</th>
+              <th className="w-32">Interest</th>
               <th className="w-28">Follow-up</th>
               <th>Summary</th>
             </tr>
@@ -83,6 +84,13 @@ export function CallTable({ calls, loading, emptyMessage = 'No calls found' }) {
                   <td>
                     {call.callOutcome ? (
                       <StatusBadge status={call.callOutcome} variant="dot" />
+                    ) : (
+                      <span className="text-xs text-primary-400">—</span>
+                    )}
+                  </td>
+                  <td>
+                    {call.interestStatus ? (
+                      <StatusBadge status={call.interestStatus} variant="dot" />
                     ) : (
                       <span className="text-xs text-primary-400">—</span>
                     )}

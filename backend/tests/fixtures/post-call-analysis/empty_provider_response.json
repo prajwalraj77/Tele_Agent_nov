@@ -1,0 +1,22 @@
+{
+  "callId": "CALL_test_empty_006",
+  "customerId": "CUS_test_empty_006",
+  "phoneNumber": "+919999999996",
+  "direction": "outbound",
+  "source": "single",
+  "provider": "gemini",
+  "model": "gemini-3.6-flash",
+  "status": "failure",
+  "error": "Empty response from AI provider",
+  "errorCode": "EMPTY_RESPONSE",
+  "providerResponse": "",
+  "analysis": null,
+  "summaryStatus": "failed",
+  "customerProjectionApplied": false,
+  "conversation": [
+    { "type": "user", "text": "Hello?", "turnId": 1 },
+    { "type": "assistant", "text": "Hello, this is Tejo EV. How can I help you?", "turnId": 2 }
+  ],
+  "conversationRate": 5,
+  "conversationSummary": "Brief call with minimal customer engagement."
+}

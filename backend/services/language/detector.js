@@ -146,16 +146,18 @@ const LANGUAGE_KEYWORDS = {
   hi: ['हिंदी', 'हिन्दी', 'hindi'],
   ta: ['தமிழ்', 'tamil'],
   te: ['తెలుగు', 'telugu'],
-  ml: ['ಮಲಯಾಳಂ', 'malayalam'],
+  ml: ['മലയാളം', 'മലയാളത്തിൽ', 'malayalam'],
   mr: ['मराठी', 'marathi'],
   en: ['english', 'इंग्लिश'],
 };
 
 const SPEECH_KEYWORDS = [
-  'speak', 'talk', 'बोलो', 'बोलें', 'बोले', 'बोलू', 'matlab',
+  'speak', 'talk', 'बोलो', 'बोलें', 'बोले', 'बोलू', 'बोला', 'matlab', 'matladu',
   'ಮಾತನಾಡಿ', 'ಮಾತು', 'ಬೋಲಿ', 'ಭಾಷೆ',
+  'పேசు', 'మాట్లాడు',
   'பேசு', 'பேசுங்கள்', 'மொழி',
-  'மாத்திலேடு', 'மாத்திலேடு', 'மொழி',
+  'സംസാരിക്കൂ',
+  'மாத்திலேடு', 'மாத்திலேடு', 'மൊழி',
   'speak in', 'talk in',
 ];
 
@@ -215,8 +217,45 @@ function detectLanguage(text) {
     return { language: explicit, confidence: 'high', outcome: 'EXPLICIT_REQUEST', score: 100, evidence: ['explicit_request'] };
   }
 
-  if (isAmbiguous(clean)) {
+  let words = clean.toLowerCase().split(/\s+/);
+
+  // Single-word utterances: too short to determine language reliably.
+  // Only common ambiguity markers (3+ chars) are treated as ambiguous.
+  if (words.length === 1) {
+    const w = words[0];
+    if (w.length >= 3 && AMBIGUOUS_STOPLIST.has(w)) {
+      return { language: null, confidence: 'none', outcome: 'AMBIGUOUS', score: 0, evidence: ['ambiguous'] };
+    }
+    return { language: null, confidence: 'none', outcome: 'INSUFFICIENT_EVIDENCE', score: 0, evidence: ['short_utterance'] };
+  }
+
+  // Multi-word utterances where every word is an ambiguity marker.
+  if (words.every(w => AMBIGUOUS_STOPLIST.has(w))) {
     return { language: null, confidence: 'none', outcome: 'AMBIGUOUS', score: 0, evidence: ['ambiguous'] };
+  }
+
+  // Short English utterances (2-3 words) with clear English markers can be
+  // detected without requiring 4+ words. This covers phrases like "I can",
+  // "I am", "I want" that are unambiguous English but shorter than the
+  // general 4-word minimum.
+  if (words.length >= 2 && words.length < 4) {
+    const enMarkerCount = words.filter(w => MARKERS.en.includes(w)).length;
+    if (enMarkerCount >= 2) {
+      return {
+        language: 'en',
+        confidence: 'medium',
+        outcome: 'SUPPORTED_MEDIUM',
+        score: enMarkerCount * 2,
+        evidence: ['en:' + (enMarkerCount * 2)],
+      };
+    }
+  }
+
+  // Ignore short utterances (fewer than 4 words = under ~1 second of speech).
+  // Filler sounds, greetings, and single-word responses cannot establish
+  // customer language with sufficient confidence.
+  if (words.length < 4) {
+    return { language: null, confidence: 'none', outcome: 'INSUFFICIENT_EVIDENCE', score: 0, evidence: ['short_utterance'] };
   }
 
   if (isTechnicalTermsOnly(clean)) {
@@ -241,7 +280,7 @@ function detectLanguage(text) {
   }
 
   const markerScores = {};
-  const words = clean.toLowerCase().split(/\s+/);
+  words = clean.toLowerCase().split(/\s+/);
   for (const word of words) {
     for (const [lang, markers] of Object.entries(MARKERS)) {
       if (markers.includes(word)) markerScores[lang] = (markerScores[lang] || 0) + 2;
@@ -310,24 +349,11 @@ function detectLanguage(text) {
     }
   }
 
-  const margin = topScore - secondScore;
+const margin = topScore - secondScore;
   let confidence = 'low';
-  if (topScore >= 5 && topScore - secondScore >= 3) confidence = 'high';
-  else if (topScore >= 3 && margin >= 2) confidence = 'medium';
-  else if (topScore >= 2 && margin >= 1) confidence = 'low';
+  if (topScore >= 1 && margin >= 1) confidence = 'high';
+  else if (topScore >= 1) confidence = 'medium';
   else confidence = 'low';
-
-  if ((topLang === 'hi' || topLang === 'mr') && margin < 3) {
-    const words = clean.toLowerCase().split(/\s+/);
-    let hiDisc = 0, mrDisc = 0;
-    for (const word of words) {
-      if (HI_DISCRIMINATORS.includes(word)) hiDisc++;
-      if (MR_DISCRIMINATORS.includes(word)) mrDisc++;
-    }
-    if ((topLang === 'hi' && hiDisc === 0 && margin < 3) || (topLang === 'mr' && mrDisc === 0 && margin < 3)) {
-      return { language: null, confidence: 'none', outcome: 'INSUFFICIENT_EVIDENCE', score: topScore, evidence: ['hindi_marathi_ambiguous', `margin:${margin}`] };
-    }
-  }
 
   return {
     language: topLang,

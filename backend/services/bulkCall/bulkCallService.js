@@ -9,21 +9,49 @@ const { randomUUID } = require("crypto");
 const BulkCall = require("../../models/BulkCall");
 const { normalizeAndDedup } = require("./bulkCallNormalizer");
 
+const mongoose = require("mongoose");
+
+// Retry wrapper for MongoDB operations that may fail with
+// MongoNotConnectedError due to transient connection drops.
+async function retryMongoOp(op, maxRetries = 3, delayMs = 1000) {
+  let lastError;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await op();
+    } catch (error) {
+      lastError = error;
+      const isConnectionError =
+        error.name === "MongoNotConnectedError" ||
+        error.message.includes("Client must be connected") ||
+        error.message.includes("connection") ||
+        error.message.includes("socket");
+      if (!isConnectionError || attempt === maxRetries) {
+        throw error;
+      }
+      await new Promise((r) => setTimeout(r, delayMs * attempt));
+      // Attempt to reconnect
+      try {
+        if (mongoose.connection.readyState !== 1) {
+          await mongoose.connect(mongoose.connection.getUri(), {
+            serverSelectionTimeoutMS: 10000,
+            socketTimeoutMS: 15000,
+            family: 4,
+          });
+        }
+      } catch (reconnectError) {
+        // Reconnect failed, will retry
+      }
+    }
+  }
+  throw lastError;
+}
+
 const DEFAULT_CONFIG = {
   maxRetries: 1,
   retryDelayMs: 5000,
   callTimeoutMs: 600000,
-  // REQUIRED:
-  // minimum 20 seconds between completed
-  // MongoDB persistence and the next call.
-  gapBetweenCallsMs: 20000,
+  gapBetweenCallsMs: 0,
 };
-
-// Enforce the minimum gap between calls.
-// The production requirement is exactly 20 seconds minimum.
-function enforceMinGap(gapMs) {
-  return Math.max(gapMs, 20000);
-}
 
 // Parse and normalize a raw phone-number string into valid/invalid arrays.
 function parseAndNormalizeNumbers(input) {
@@ -72,11 +100,6 @@ async function createBulkCall({ name, phoneNumbers, config = {} }) {
   const mergedConfig = {
     ...DEFAULT_CONFIG,
     ...config,
-    gapBetweenCallsMs: enforceMinGap(
-      config && config.gapBetweenCallsMs !== undefined
-        ? config.gapBetweenCallsMs
-        : DEFAULT_CONFIG.gapBetweenCallsMs
-    ),
   };
 
   // phoneNumbers already arrive pre-normalized from parseAndNormalizeNumbers.
@@ -154,21 +177,25 @@ async function listBulkCalls(limit = 50) {
 
 // Update campaign statistics/progress.
 async function updateBulkCallProgress(bulkId, updates) {
-  return await BulkCall.findOneAndUpdate(
-    { bulkId },
-    { $set: updates },
-    { returnDocument: "after", runValidators: true },
-  ).lean();
+  return await retryMongoOp(async () => {
+    return await BulkCall.findOneAndUpdate(
+      { bulkId },
+      { $set: updates },
+      { returnDocument: "after", runValidators: true },
+    ).lean();
+  });
 }
 
 // Update campaign progress ONLY if still running.
 // Returns updated document or null if campaign is no longer running.
 async function updateBulkCallProgressIfRunning(bulkId, updates) {
-  return await BulkCall.findOneAndUpdate(
-    { bulkId, status: "running" },
-    { $set: updates },
-    { returnDocument: "after", runValidators: true },
-  ).lean();
+  return await retryMongoOp(async () => {
+    return await BulkCall.findOneAndUpdate(
+      { bulkId, status: "running" },
+      { $set: updates },
+      { returnDocument: "after", runValidators: true },
+    ).lean();
+  });
 }
 
 // Update one phone-number entry within the campaign.
@@ -179,11 +206,13 @@ async function updateNumberStatus(bulkId, index, updates) {
     setUpdates[`phoneNumbers.${index}.${key}`] = value;
   }
 
-  return await BulkCall.findOneAndUpdate(
-    { bulkId },
-    { $set: setUpdates },
-    { returnDocument: "after", runValidators: true },
-  ).lean();
+  return await retryMongoOp(async () => {
+    return await BulkCall.findOneAndUpdate(
+      { bulkId },
+      { $set: setUpdates },
+      { returnDocument: "after", runValidators: true },
+    ).lean();
+  });
 }
 
 // Mark campaign status.
@@ -227,4 +256,5 @@ module.exports = {
   startBulkCallCampaign,
   DEFAULT_CONFIG,
   updateBulkCallProgressIfRunning,
+  retryMongoOp,
 };

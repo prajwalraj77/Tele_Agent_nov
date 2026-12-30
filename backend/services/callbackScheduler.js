@@ -209,4 +209,5 @@ function startCallbackScheduler() {
 
 module.exports = {
   startCallbackScheduler,
+  checkCallbacks,
 };

@@ -272,5 +272,38 @@ describe('Language Detector', () => {
       assert.strictEqual(detectExplicitRequest('ಕನ್ನಡ ಮಾತನಾಡಿ'), 'kn');
       assert.strictEqual(detectExplicitRequest('मराठी बोलो'), 'mr');
     });
+
+    test('Hindi vs Marathi close Devanagari scores — detector distinguishes', () => {
+      // Both use Devanagari script but have different discriminator words.
+      // Hindi has strong discriminators (है, का, के, की); Marathi has different ones (आहे, ची, चा).
+      const hiResult = detectLanguage('मैं पुस्तक पढ़ रहा हूँ और आपको बताऊंगा');
+      const mrResult = detectLanguage('मी पुस्तक वाचत आहे आणि तुम्हाला सांगणार');
+      assert.strictEqual(hiResult.language, 'hi');
+      assert.strictEqual(mrResult.language, 'mr');
+      // Neither should be INSUFFICIENT_EVIDENCE just because script is shared
+      assert.notStrictEqual(hiResult.outcome, 'INSUFFICIENT_EVIDENCE');
+      assert.notStrictEqual(mrResult.outcome, 'INSUFFICIENT_EVIDENCE');
+    });
+
+    test('Six evidence points produce supported detection, not insufficient', () => {
+      // Six English marker words should yield SUPPORTED_MEDIUM or higher.
+      const result = detectLanguage('I can see that you want the E4 Pro scooter');
+      assert.strictEqual(result.language, 'en');
+      assert.ok(['SUPPORTED_MEDIUM', 'SUPPORTED_HIGH'].includes(result.outcome));
+    });
+
+    test('Eight evidence points produce supported detection', () => {
+      const result = detectLanguage('I want to know the price and warranty of E4 Pro scooter today');
+      assert.strictEqual(result.language, 'en');
+      assert.ok(['SUPPORTED_MEDIUM', 'SUPPORTED_HIGH'].includes(result.outcome));
+    });
+
+    test('One noisy English utterance does not switch language back', () => {
+      // A single ambiguous word like "yes" cannot override established Kannada context.
+      const result = detectLanguage('yes');
+      assert.strictEqual(result.language, null);
+      assert.strictEqual(result.outcome, 'AMBIGUOUS');
+      assert.strictEqual(result.confidence, 'none');
+    });
   });
 });

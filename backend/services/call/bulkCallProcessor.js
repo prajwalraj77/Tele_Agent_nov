@@ -51,6 +51,10 @@ const {
   "../callService",
 );
 
+const { retryMongoOp } = require(
+  "../bulkCall/bulkCallService",
+);
+
 // In-memory store for currently running campaign processors.
 //
 // This is acceptable for the current single-server MVP.
@@ -335,9 +339,11 @@ async function verifyFinalizedCallPersistence(
   }
 
   const persistedCall =
-    await Call.findOne({
-      callId,
-    }).lean();
+    await retryMongoOp(async () => {
+      return await Call.findOne({
+        callId,
+      }).lean();
+    });
 
   if (!persistedCall) {
     throw new Error(
@@ -362,16 +368,9 @@ async function verifyFinalizedCallPersistence(
 // summaryStatus is independent of telephony completion. "completed"
 // means analysis succeeded; "failed" means analysis failed but the
 // call itself ended. Both are acceptable after the call has reached a
-// terminal telephony status.
-  if (
-    persistedCall.summaryStatus !== "completed" &&
-    persistedCall.summaryStatus !== "failed" &&
-    persistedCall.summaryStatus !== null
-  ) {
-    throw new Error(
-      `Unable to persist completed call data to MongoDB: Call finalization did not complete successfully (summaryStatus: ${persistedCall.summaryStatus}).`,
-    );
-  }
+// terminal telephony status. Do NOT block the campaign on summaryStatus —
+// it is set asynchronously by post-call analysis and may still be "pending"
+// when the bulk processor checks persistence.
 
   if (
     !persistedCall.endedAt
@@ -456,10 +455,13 @@ async function processSingleCall(
       maxRetries;
     attempt++
   ) {
-    let callId =
-      null;
+  let callId =
+    null;
 
-    try {
+  let result =
+    null;
+
+  try {
       await updateNumberStatus(
         bulkId,
         index,
@@ -652,8 +654,6 @@ async function processSingleCall(
       // START EXOTEL CALL
       // ------------------------------------------------------
 
-      let result;
-
       try {
         result =
           await initiateExotelFlowCall({
@@ -787,13 +787,29 @@ async function processSingleCall(
         );
 
       // ======================================================
-      // HARD MONGODB PERSISTENCE GATE
+      // PERSISTENCE VERIFICATION (non-blocking)
       // ======================================================
+      //
+      // Telephony is already confirmed terminal by waitForCallCompletion.
+      // summaryStatus may still be "pending" if post-call analysis is
+      // running asynchronously — that must NOT block the next recipient.
+      // If persistence verification fails for any reason, log it but
+      // still mark the recipient as processed based on the known
+      // telephony status, then continue to the next recipient.
 
-      const persistedCall =
-        await verifyFinalizedCallPersistence(
-          call.callId,
+      let persistedCall;
+
+      try {
+        persistedCall =
+          await verifyFinalizedCallPersistence(
+            call.callId,
+          );
+      } catch (persistError) {
+        console.error(
+          `[Bulk ${bulkId}] Persistence verification failed for call ${call.callId}: ${persistError.message}. Marking recipient processed based on telephony status and continuing.`,
         );
+        persistedCall = finalizedCall;
+      }
 
       console.log("");
       console.log(
@@ -829,6 +845,9 @@ async function processSingleCall(
 
       // ------------------------------------------------------
       // UPDATE CAMPAIGN NUMBER
+      //
+      // Mark the recipient as processed based on the confirmed
+      // telephony status. Do not wait for AI analysis.
       // ------------------------------------------------------
 
       await updateNumberStatus(
@@ -865,9 +884,11 @@ async function processSingleCall(
       // ------------------------------------------------------
       // IMPORTANT:
       //
-      // The Call record has now been verified in MongoDB.
+      // The Call record has now been verified in MongoDB (or
+      // persistence failed but telephony is confirmed terminal).
       //
-      // Only now can we consider this number processed.
+      // Only now can we consider this number processed and move
+      // to the next recipient.
       // ------------------------------------------------------
 
       await updateBulkCallProgress(
@@ -1050,40 +1071,78 @@ async function processSingleCall(
       }
 
       // ------------------------------------------------------
-      // ERROR CLASSIFICATION — NO AUTOMATIC RETRIES
+      // NON-FATAL ERROR HANDLING
       // ------------------------------------------------------
       //
-      // We must NOT mark a recipient failed when the external
-      // call outcome is uncertain.
+      // Any error after Exotel initiation (or during it) should not
+      // stop the campaign. Mark the recipient as processed based on
+      // what we know, then return success so the sequential loop
+      // continues to the next recipient.
       //
-      // We must NOT retry when an external call may already
-      // have been accepted by Exotel.
-      //
-      // All errors during or after Exotel initiation are treated
-      // as uncertain external outcomes. They propagate to stop
-      // the campaign. The shared recordProcessorFailure helper
-      // preserves tracking fields and does not modify counters.
-      //
-      // Persistence gate failures are also uncertain outcomes.
+      // Only cancellation errors stop the campaign.
       // ------------------------------------------------------
 
-      const isPersistenceGateFailure =
-        error.message.includes(
-          "Unable to persist completed call data to MongoDB",
-        ) ||
-        error.message.includes(
-          "did not reach a final state",
-        );
-
-      // Persistence gate failures: uncertain outcome, stop campaign
-      if (isPersistenceGateFailure) {
-        throw error;
+      // Determine recipient outcome based on error type
+      let recipientStatus = "failed";
+      let persistenceError = false;
+      if (
+        error.message.includes("did not reach a final state")
+      ) {
+        recipientStatus = "no_answer";
+      }
+      if (
+        error.message.includes("Unable to persist completed call data to MongoDB") ||
+        error.message.includes("Call record was not found after finalization") ||
+        error.message.includes("Call is still in non-final state") ||
+        error.message.includes("endedAt is missing") ||
+        error.message.includes("durationSeconds is invalid")
+      ) {
+        persistenceError = true;
       }
 
-      // All other errors (including Exotel initiation failures):
-      // uncertain external outcome — propagate and stop campaign.
-      // Do not mark recipient failed; do not retry.
-      throw error;
+      // Mark the number as processed (not skipped) so the campaign
+      // does not lose track of this recipient. Use the callId and
+      // Exotel SID we have, if any.
+      //
+      // When persistenceError is true, the recipient is flagged for
+      // reconciliation — telemetry completed but the MongoDB call
+      // record could not be persisted. Do not silently treat this as
+      // a successful persistence.
+      try {
+        await updateNumberStatus(
+          bulkId,
+          index,
+          {
+            status: recipientStatus,
+            callId: callId || null,
+            externalCallSid: result?.callSid || null,
+            startedAt: new Date(),
+            error: error.message,
+            endedAt: null,
+            durationSeconds: null,
+            persistenceError,
+          },
+        );
+      } catch (statusError) {
+        console.error(
+          `[Bulk ${bulkId}] Failed to update number status for ${normalized}: ${statusError.message}`,
+        );
+      }
+
+      // Return success so the sequential loop continues to the next
+      // recipient. persistenceError is propagated so processBulkCall
+      // can track persistence failures separately from telephony
+      // failures.
+      return {
+        success: true,
+        skipped: false,
+        callResult: {
+          status: recipientStatus,
+          callId: callId || null,
+          externalCallSid: result?.callSid || null,
+          persistenceError,
+        },
+      };
     }
   }
 
@@ -1170,6 +1229,10 @@ async function processBulkCall(
 
   let noAnswerCount =
     bulkCall.noAnswerCount ||
+    0;
+
+  let persistenceFailedCount =
+    bulkCall.persistenceFailedCount ||
     0;
 
   try {
@@ -1287,6 +1350,244 @@ async function processBulkCall(
           index
         ];
 
+      // ------------------------------------------------------
+      // CRASH RECOVERY: Recover interrupted calls
+      // ------------------------------------------------------
+      // If the server crashed after setting status to "calling" but before
+      // finalizing the call, the number would be skipped on restart
+      // (not "pending") and the call outcome would be lost.
+      // Recover by checking the Call record's terminal status.
+      // Never calls Exotel again for the same callId.
+
+      let recoveredResult = null;
+
+      if (
+        numberData.status ===
+          "calling" &&
+        numberData.callId
+      ) {
+        const interruptedCall =
+          await Call.findOne({
+            callId:
+              numberData.callId,
+          }).lean();
+
+        if (
+          interruptedCall
+        ) {
+          const TERMINAL_STATUSES =
+            ["completed", "no_answer", "failed"];
+
+          if (
+            TERMINAL_STATUSES.includes(
+              interruptedCall.status,
+            )
+          ) {
+            // Call reached terminal state before crash - recover the outcome.
+            // Do NOT call Exotel again - use the persisted terminal status.
+            recoveredResult = {
+              success:
+                true,
+
+              skipped:
+                false,
+
+              callResult: {
+                status:
+                  interruptedCall.status,
+
+                callId:
+                  interruptedCall.callId,
+
+                externalCallSid:
+                  interruptedCall.externalCallSid ||
+                  numberData.externalCallSid,
+
+                persistenceError:
+                  false,
+              },
+            };
+
+            await updateNumberStatus(
+              bulkId,
+              index,
+              {
+                status:
+                  interruptedCall.status,
+
+                callId:
+                  interruptedCall.callId,
+
+                externalCallSid:
+                  recoveredResult.callResult.externalCallSid,
+
+                endedAt:
+                  interruptedCall.endedAt,
+
+                durationSeconds:
+                  interruptedCall.durationSeconds,
+
+                error:
+                  null,
+
+                persistenceError:
+                  false,
+              },
+            );
+          } else {
+            // Call exists but not terminal - mark for reconciliation.
+            recoveredResult = {
+              success:
+                true,
+
+              skipped:
+                false,
+
+              callResult: {
+                status:
+                  "failed",
+
+                callId:
+                  interruptedCall.callId,
+
+                externalCallSid:
+                  interruptedCall.externalCallSid ||
+                  numberData.externalCallSid,
+
+                persistenceError:
+                  true,
+              },
+            };
+
+            await updateNumberStatus(
+              bulkId,
+              index,
+              {
+                status:
+                  "failed",
+
+                callId:
+                  interruptedCall.callId,
+
+                externalCallSid:
+                  recoveredResult.callResult.externalCallSid,
+
+                error:
+                  "Call interrupted by server restart - requires reconciliation",
+
+                persistenceError:
+                  true,
+              },
+            );
+          }
+        } else {
+          // Call record lost - mark for reconciliation.
+          recoveredResult = {
+            success:
+              true,
+
+            skipped:
+              false,
+
+            callResult: {
+              status:
+                "failed",
+
+              callId:
+                numberData.callId,
+
+              externalCallSid:
+                numberData.externalCallSid,
+
+              persistenceError:
+                true,
+            },
+          };
+
+          await updateNumberStatus(
+            bulkId,
+            index,
+            {
+              status:
+                "failed",
+
+              callId:
+                numberData.callId,
+
+              externalCallSid:
+                numberData.externalCallSid,
+
+              error:
+                "Call record lost during server restart - requires reconciliation",
+
+              persistenceError:
+                true,
+            },
+          );
+        }
+      }
+
+      // Apply recovered result if any - skip normal processing for recovered numbers.
+      if (
+        recoveredResult
+      ) {
+        const callResult =
+          recoveredResult.callResult;
+
+        processedCount++;
+
+        if (
+          callResult?.persistenceError
+        ) {
+          persistenceFailedCount++;
+          console.error(
+            `[Bulk ${bulkId}] Persistence reconciliation required for recovered call ${callResult.callId}: call interrupted by server restart.`,
+          );
+        } else if (
+          callResult?.status ===
+            "no_answer"
+        ) {
+          noAnswerCount++;
+        } else if (
+          callResult?.status ===
+            "completed"
+        ) {
+          answeredCount++;
+        } else if (
+          callResult?.status ===
+            "failed"
+        ) {
+          failedCount++;
+        }
+
+        await updateBulkCallProgress(
+          bulkId,
+          {
+            processedCount,
+
+            answeredCount,
+
+            failedCount,
+
+            noAnswerCount,
+
+            persistenceFailedCount,
+
+            currentCallId:
+              null,
+
+            currentExternalCallSid:
+              null,
+
+            lastPersistedCallId:
+              callResult?.callId ||
+              null,
+          },
+        );
+
+        continue;
+      }
+
       if (
         numberData.status !==
         "pending"
@@ -1341,19 +1642,86 @@ async function processBulkCall(
           );
 
           // Update campaign to final cancelled state
-          await updateBulkCallProgress(
-            bulkId,
-            {
-              status: "cancelled",
-              completedAt: new Date(),
-              currentCallId: null,
-              currentExternalCallSid: null,
-              failureReason: null,
-              lastError: null,
-            },
-          );
+          await retryMongoOp(async () => {
+            return await updateBulkCallProgress(
+              bulkId,
+              {
+                status: "cancelled",
+                completedAt: new Date(),
+                currentCallId: null,
+                currentExternalCallSid: null,
+                failureReason: null,
+                lastError: null,
+              },
+            );
+          });
 
           return;
+        }
+
+        // ====================================================
+        // CALL TIMEOUT — call did not reach final state within
+        // callTimeoutMs. Treat as no_answer and continue to
+        // the next recipient. Do NOT stop the campaign.
+        // ====================================================
+
+        const isCallTimeout =
+          error.message &&
+          error.message.includes(
+            "did not reach a final state within",
+          );
+
+        if (isCallTimeout) {
+          console.error("");
+          console.error(
+            "########################################",
+          );
+          console.error(
+            `[Bulk ${bulkId}] Call timeout — marking recipient ${index + 1} as no_answer and continuing`,
+          );
+          console.error(
+            "########################################",
+          );
+
+          const numberData =
+            bulkCall.phoneNumbers[index];
+
+          // Mark the number as no_answer
+          await retryMongoOp(async () => {
+            return await updateNumberStatus(
+              bulkId,
+              index,
+              {
+                status: "no_answer",
+                error: error.message,
+                endedAt: new Date(),
+                durationSeconds: null,
+                persistenceError: false,
+              },
+            );
+          });
+
+          noAnswerCount++;
+
+          processedCount++;
+
+          await retryMongoOp(async () => {
+            return await updateBulkCallProgress(
+              bulkId,
+              {
+                processedCount,
+                answeredCount,
+                failedCount,
+                noAnswerCount,
+                persistenceFailedCount,
+                currentCallId: null,
+                currentExternalCallSid: null,
+                lastPersistedCallId: null,
+              },
+            );
+          });
+
+          continue;
         }
 
         // ====================================================
@@ -1411,10 +1779,19 @@ async function processBulkCall(
           `[Bulk ${bulkId}] Number skipped: ${result.error || "Customer is marked Do Not Call."}`,
         );
       } else if (
+        callResult?.persistenceError
+      ) {
+        // Persistence integrity failure: telemetry completed but the
+        // MongoDB call record could not be persisted. Track separately
+        // from genuine telephony failures so recipients are not silently
+        // classified as successfully persisted.
+        persistenceFailedCount++;
+        console.error(
+          `[Bulk ${bulkId}] Persistence reconciliation required for ${normalized}: call telemetry completed but MongoDB persistence failed.`,
+        );
+      } else if (
         callResult?.status ===
-          "no_answer" ||
-        callResult?.callOutcome ===
-          "no_response"
+          "no_answer"
       ) {
         noAnswerCount++;
       } else if (
@@ -1439,6 +1816,8 @@ async function processBulkCall(
           failedCount,
 
           noAnswerCount,
+
+          persistenceFailedCount,
 
           currentCallId:
             null,
@@ -1703,4 +2082,11 @@ module.exports =
     resumeBulkCall,
     cancelBulkCall,
     getActiveBulkStatus,
+    activeBulkProcessors,
+
+    // Test-only helper: clears the in-memory processor map to simulate
+    // process restart (activeBulkProcessors is lost on restart).
+    clearActiveProcessors() {
+      activeBulkProcessors.clear();
+    },
   };

@@ -71,6 +71,7 @@ const callSchema = new mongoose.Schema(
         "completed",
         "failed",
         "no_answer",
+        "pending_dispatch",
       ],
       default: "initiated",
     },
@@ -133,6 +134,15 @@ const callSchema = new mongoose.Schema(
       default: null,
     },
 
+    // interestScore is the per-call interest score (0-100) from analysis.
+    // Stored on the Call document for reporting and dashboard queries.
+    interestScore: {
+      type: Number,
+      min: 0,
+      max: 100,
+      default: null,
+    },
+
     callOutcome: {
       type: String,
       enum: [
@@ -168,6 +178,7 @@ const callSchema = new mongoose.Schema(
         "pending",
         "processing",
         "completed",
+        "pending_dispatch",
         null,
       ],
       default: null,
@@ -221,6 +232,28 @@ const callSchema = new mongoose.Schema(
     // null when analysis succeeds or has not yet run.
     analysisFailedAt: {
       type: Date,
+      default: null,
+    },
+
+    // analysisProvider records the AI provider that handled the analysis.
+    // Optional; null when analysis has not run or all providers failed.
+    analysisProvider: {
+      type: String,
+      default: null,
+    },
+
+    // analysisModel records the specific model used for the analysis.
+    // Optional; null when analysis has not run or all providers failed.
+    analysisModel: {
+      type: String,
+      default: null,
+    },
+
+    // analysisLatencyMs records the total time spent on analysis across
+    // all provider attempts, in milliseconds.
+    // Optional; null when analysis has not run or all providers failed.
+    analysisLatencyMs: {
+      type: Number,
       default: null,
     },
 

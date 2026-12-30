@@ -17,7 +17,7 @@ async function main() {
       maxRetries: 1,
       retryDelayMs: 5000,
       callTimeoutMs: 600000,
-      gapBetweenCallsMs: 20000
+      gapBetweenCallsMs: 0
     },
     status: 'created'
   });

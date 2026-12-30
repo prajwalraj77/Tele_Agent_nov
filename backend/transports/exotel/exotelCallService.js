@@ -155,8 +155,6 @@ async function initiateExotelFlowCall({
   customerExists = false,
   callId = null,
 }) {
-  validateExotelConfig();
-
   // ----------------------------------------------------------
   // NORMALIZE CUSTOMER NUMBER
   // ----------------------------------------------------------
@@ -164,19 +162,25 @@ async function initiateExotelFlowCall({
   const customerPhoneNumber =
     normalizePhoneNumber(phoneNumber);
 
-  // ----------------------------------------------------------
-  // DNC ENFORCEMENT
-  // ----------------------------------------------------------
-  // Prevent outbound promotional calls to customers who have
-  // explicitly opted out (doNotCall = true). Inbound calls
-  // are not affected by this check.
-  const customerContext = await getCustomerContext(customerPhoneNumber);
-  if (customerContext.doNotCall) {
+  // ============================================================
+  // FAIL-CLOSED DNC GUARD (first check, before any Exotel validation)
+  // ============================================================
+  // Re-check DNC immediately before any outbound Exotel request.
+  // This is the last line of defense: even if an upstream caller
+  // skipped its own DNC check, or if DNC was set between the
+  // upstream check and this point, we never dial a DNC customer.
+  // This check runs before validateExotelConfig() so that a missing
+  // Exotel config can never cause a DNC customer to be dialed.
+  const preDialContext =
+    await getCustomerContext(customerPhoneNumber);
+  if (preDialContext.doNotCall) {
     const error = new Error("Customer is marked as Do Not Call");
     error.code = "DO_NOT_CALL";
     error.customerPhoneNumber = customerPhoneNumber;
     throw error;
   }
+
+  validateExotelConfig();
 
   // ----------------------------------------------------------
   // EXOTEL FLOW URL

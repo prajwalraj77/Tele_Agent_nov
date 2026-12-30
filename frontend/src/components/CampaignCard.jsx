@@ -13,6 +13,7 @@ export function CampaignCard({ campaign, onStart, onPause, onResume, onCancel, o
   const answeredCount = toFiniteNumber(campaign.answeredCount)
   const failedCount = toFiniteNumber(campaign.failedCount)
   const noAnswerCount = toFiniteNumber(campaign.noAnswerCount)
+  const persistenceFailedCount = toFiniteNumber(campaign.persistenceFailedCount)
 
   const progress = totalNumbers > 0
     ? Math.min(100, Math.max(0, Math.round((processedCount / totalNumbers) * 100)))
@@ -69,6 +70,10 @@ export function CampaignCard({ campaign, onStart, onPause, onResume, onCancel, o
         <div className="bg-warning-50 rounded-xl p-3">
           <p className="text-xs font-medium text-warning-600">No Answer</p>
           <p className="text-xl font-bold text-warning-700 mt-0.5 tabular-nums">{noAnswerCount}</p>
+        </div>
+        <div className="bg-info-50 rounded-xl p-3">
+          <p className="text-xs font-medium text-info-600">Persistence Failed</p>
+          <p className="text-xl font-bold text-info-700 mt-0.5 tabular-nums">{persistenceFailedCount}</p>
         </div>
       </div>
 

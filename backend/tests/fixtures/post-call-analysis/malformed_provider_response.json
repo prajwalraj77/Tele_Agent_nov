@@ -1,0 +1,22 @@
+{
+  "callId": "CALL_test_malformed_005",
+  "customerId": "CUS_test_malformed_005",
+  "phoneNumber": "+919999999995",
+  "direction": "inbound",
+  "source": "single",
+  "provider": "gemini",
+  "model": "gemini-3.8-flash",
+  "status": "failure",
+  "error": "Invalid JSON in provider response",
+  "errorCode": "PARSE_ERROR",
+  "providerResponse": "This is not valid JSON at all. The customer seemed interested in electric vehicles and asked about pricing but I cannot format this properly for you.",
+  "analysis": null,
+  "summaryStatus": "failed",
+  "customerProjectionApplied": false,
+  "conversation": [
+    { "type": "user", "text": "What is the price of Tejo EV?", "turnId": 1 },
+    { "type": "assistant", "text": "The price starts at 95,000 rupees.", "turnId": 2 }
+  ],
+  "conversationRate": 50,
+  "conversationSummary": "Customer asked about Tejo EV pricing."
+}

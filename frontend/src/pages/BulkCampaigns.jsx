@@ -208,6 +208,7 @@ export function BulkCampaigns() {
     const answeredCount = selectedCampaign.answeredCount || 0
     const failedCount = selectedCampaign.failedCount || 0
     const noAnswerCount = selectedCampaign.noAnswerCount || 0
+    const persistenceFailedCount = selectedCampaign.persistenceFailedCount || 0
     const progress = totalNumbers > 0 ? Math.min(100, Math.max(0, Math.round((processedCount / totalNumbers) * 100))) : 0
 
     return (
@@ -248,6 +249,10 @@ export function BulkCampaigns() {
                 <div className="bg-warning-50 rounded-xl p-3">
                   <p className="text-xs font-medium text-warning-600">No Answer</p>
                   <p className="text-lg font-bold text-warning-700 mt-0.5 tabular-nums">{noAnswerCount}</p>
+                </div>
+                <div className="bg-info-50 rounded-xl p-3">
+                  <p className="text-xs font-medium text-info-600">Persistence Failed</p>
+                  <p className="text-lg font-bold text-info-700 mt-0.5 tabular-nums">{persistenceFailedCount}</p>
                 </div>
               </div>
             </div>

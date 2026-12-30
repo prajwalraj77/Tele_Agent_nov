@@ -1,4 +1,5 @@
 const Call = require("../models/Call");
+const { retryMongoOp } = require("./bulkCall/bulkCallService");
 
 // Creates the Call document when a call starts.
 async function createCall({
@@ -25,29 +26,31 @@ async function createCall({
   summaryStatus = "pending",
   bulkId = null,
 }) {
-  return await Call.create({
-    callId,
-    externalCallSid,
-    customerId,
-    phoneNumber,
-    direction,
-    status,
-    startedAt: startedAt || new Date(),
-    answeredAt,
-    endedAt,
-    durationSeconds,
-    summary,
-    language,
-    interestStatus,
-    callOutcome,
-    followUpRequired,
-    followUpDate,
-    followUpAt,
-    callbackStatus,
-    callbackReason,
-    nextAction,
-    summaryStatus,
-    bulkId,
+  return await retryMongoOp(async () => {
+    return await Call.create({
+      callId,
+      externalCallSid,
+      customerId,
+      phoneNumber,
+      direction,
+      status,
+      startedAt: startedAt || new Date(),
+      answeredAt,
+      endedAt,
+      durationSeconds,
+      summary,
+      language,
+      interestStatus,
+      callOutcome,
+      followUpRequired,
+      followUpDate,
+      followUpAt,
+      callbackStatus,
+      callbackReason,
+      nextAction,
+      summaryStatus,
+      bulkId,
+    });
   });
 }
 
@@ -64,11 +67,13 @@ async function updateCall(
   if (session) {
     options.session = session;
   }
-  return await Call.findOneAndUpdate(
-    { callId },
-    { $set: updates },
-    options,
-  );
+  return await retryMongoOp(async () => {
+    return await Call.findOneAndUpdate(
+      { callId },
+      { $set: updates },
+      options,
+    );
+  });
 }
 
 // Gets a Call by internal ID.
@@ -104,11 +109,13 @@ async function updateCallByExternalSid(
   if (session) {
     options.session = session;
   }
-  return await Call.findOneAndUpdate(
-    { externalCallSid },
-    { $set: updates },
-    options,
-  );
+  return await retryMongoOp(async () => {
+    return await Call.findOneAndUpdate(
+      { externalCallSid },
+      { $set: updates },
+      options,
+    );
+  });
 }
 
 // Lists recent calls.

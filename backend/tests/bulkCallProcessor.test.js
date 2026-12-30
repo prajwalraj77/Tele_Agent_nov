@@ -49,7 +49,7 @@ function makeBulkCallDoc({
       maxRetries: 1,
       retryDelayMs: 1000,
       callTimeoutMs: 60000,
-      gapBetweenCallsMs: 20000,
+      gapBetweenCallsMs: 0,
     },
     startedAt: new Date(),
   });

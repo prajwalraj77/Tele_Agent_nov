@@ -1,0 +1,352 @@
+{
+  "generatedAt": "2026-12-29T07:29:53.496Z",
+  "totalTests": 5,
+  "passed": 3,
+  "failed": 2,
+  "persistenceVerified": 3,
+  "customerProjectionVerified": 3,
+  "results": [
+    {
+      "testName": "V1: successful analysis persistence",
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "callId": "CALL_VERIFY_1_1798529392331_2",
+      "status": "passed",
+      "errorCode": null,
+      "durationMs": 53,
+      "fallbackOccurred": false,
+      "persistenceVerified": true,
+      "customerProjectionVerified": true,
+      "verificationDetails": {
+        "callDocumentFound": true,
+        "callDocumentFields": {
+          "summary": "Customer inquired about Tejo EV pricing and showed interest.",
+          "interestStatus": "interested",
+          "interestScore": 85,
+          "callOutcome": "callback_requested",
+          "followUpRequired": true,
+          "followUpDate": "2026-12-30T00:00:00.000Z",
+          "callbackReason": "Customer requested callback",
+          "nextAction": "Schedule callback",
+          "summaryStatus": "completed",
+          "customerProjectionApplied": true
+        },
+        "customerDocumentFound": true,
+        "customerDocumentFields": {
+          "latestCallId": null,
+          "interestStatus": "interested",
+          "interestScore": 85,
+          "followUpRequired": true,
+          "doNotCall": false,
+          "projectedCallIds": [
+            "CALL_VERIFY_1_1798529392331_2"
+          ]
+        },
+        "fieldMismatches": [],
+        "missingFields": [],
+        "stages": [
+          {
+            "name": "call_read_back",
+            "success": true,
+            "detail": "Read Call document in 26ms",
+            "timestamp": 1798529392437
+          },
+          {
+            "name": "call_field_verification",
+            "success": true,
+            "detail": "Checked 10 fields",
+            "timestamp": 1798529392438
+          },
+          {
+            "name": "customer_read_back",
+            "success": true,
+            "detail": "Read Customer document in 26ms",
+            "timestamp": 1798529392464
+          },
+          {
+            "name": "customer_projection_verification",
+            "success": true,
+            "detail": "Call ID present in projectedCallIds",
+            "timestamp": 1798529392464
+          }
+        ]
+      },
+      "readBackDurationMs": 53
+    },
+    {
+      "testName": "V2: failed analysis persistence",
+      "provider": "gemini",
+      "model": "gemini-3.8-flash",
+      "callId": "CALL_VERIFY_2_1798529392541_5",
+      "status": "passed",
+      "errorCode": null,
+      "durationMs": 362,
+      "fallbackOccurred": true,
+      "persistenceVerified": true,
+      "customerProjectionVerified": true,
+      "verificationDetails": {
+        "callDocumentFound": true,
+        "callDocumentFields": {
+          "summary": "Analysis failed: provider error.",
+          "interestStatus": null,
+          "interestScore": null,
+          "callOutcome": null,
+          "followUpRequired": false,
+          "followUpDate": null,
+          "callbackReason": null,
+          "nextAction": null,
+          "summaryStatus": "failed",
+          "customerProjectionApplied": false
+        },
+        "customerDocumentFound": true,
+        "customerDocumentFields": {
+          "latestCallId": null,
+          "interestStatus": null,
+          "interestScore": null,
+          "followUpRequired": false,
+          "doNotCall": false,
+          "projectedCallIds": []
+        },
+        "fieldMismatches": [],
+        "missingFields": [],
+        "stages": [
+          {
+            "name": "call_read_back",
+            "success": true,
+            "detail": "Read Call document in 340ms",
+            "timestamp": 1798529392937
+          },
+          {
+            "name": "call_field_verification",
+            "success": true,
+            "detail": "Checked 10 fields",
+            "timestamp": 1798529392937
+          },
+          {
+            "name": "customer_read_back",
+            "success": true,
+            "detail": "Read Customer document in 22ms",
+            "timestamp": 1798529392959
+          },
+          {
+            "name": "customer_projection_verification",
+            "success": true,
+            "detail": "Call ID correctly absent from projectedCallIds",
+            "timestamp": 1798529392959
+          }
+        ]
+      },
+      "readBackDurationMs": 362
+    },
+    {
+      "testName": "V3: missing call document",
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "callId": "CALL_VERIFY_MISSING_1798529393031_7",
+      "status": "failed",
+      "errorCode": "CALL_NOT_FOUND",
+      "durationMs": 23,
+      "fallbackOccurred": false,
+      "persistenceVerified": false,
+      "customerProjectionVerified": false,
+      "verificationDetails": {
+        "callDocumentFound": false,
+        "callDocumentFields": {},
+        "customerDocumentFound": false,
+        "customerDocumentFields": {},
+        "fieldMismatches": [],
+        "missingFields": [],
+        "stages": [
+          {
+            "name": "call_read_back",
+            "success": false,
+            "detail": "Call document CALL_VERIFY_MISSING_1798529393031_7 not found in MongoDB",
+            "timestamp": 1798529393054
+          }
+        ]
+      },
+      "readBackDurationMs": 23
+    },
+    {
+      "testName": "V4: field mismatch detection",
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "callId": "CALL_VERIFY_4_1798529393129_9",
+      "status": "failed",
+      "errorCode": "CUSTOMER_PROJECTION_MISSING",
+      "durationMs": 43,
+      "fallbackOccurred": false,
+      "persistenceVerified": false,
+      "customerProjectionVerified": false,
+      "verificationDetails": {
+        "callDocumentFound": true,
+        "callDocumentFields": {
+          "summary": "Wrong summary persisted.",
+          "interestStatus": "uncertain",
+          "interestScore": 30,
+          "callOutcome": "normal",
+          "followUpRequired": false,
+          "followUpDate": null,
+          "callbackReason": null,
+          "nextAction": null,
+          "summaryStatus": "completed",
+          "customerProjectionApplied": false
+        },
+        "customerDocumentFound": true,
+        "customerDocumentFields": {
+          "latestCallId": null,
+          "interestStatus": null,
+          "interestScore": null,
+          "followUpRequired": false,
+          "doNotCall": false,
+          "projectedCallIds": []
+        },
+        "fieldMismatches": [
+          {
+            "field": "summary",
+            "expected": "Customer inquired about Tejo EV pricing and showed interest.",
+            "actual": "Wrong summary persisted."
+          },
+          {
+            "field": "interestStatus",
+            "expected": "interested",
+            "actual": "uncertain"
+          },
+          {
+            "field": "interestScore",
+            "expected": 85,
+            "actual": 30
+          },
+          {
+            "field": "callOutcome",
+            "expected": "callback_requested",
+            "actual": "normal"
+          },
+          {
+            "field": "followUpRequired",
+            "expected": true,
+            "actual": false
+          },
+          {
+            "field": "followUpDate",
+            "expected": "2026-12-30",
+            "actual": null
+          },
+          {
+            "field": "callbackReason",
+            "expected": "Customer requested callback",
+            "actual": null
+          },
+          {
+            "field": "nextAction",
+            "expected": "Schedule callback",
+            "actual": null
+          },
+          {
+            "field": "customerProjectionApplied",
+            "expected": true,
+            "actual": false
+          },
+          {
+            "field": "projectedCallIds",
+            "expected": "includes CALL_VERIFY_4_1798529393129_9",
+            "actual": []
+          }
+        ],
+        "missingFields": [],
+        "stages": [
+          {
+            "name": "call_read_back",
+            "success": true,
+            "detail": "Read Call document in 21ms",
+            "timestamp": 1798529393201
+          },
+          {
+            "name": "call_field_verification",
+            "success": false,
+            "detail": "Checked 10 fields",
+            "timestamp": 1798529393201
+          },
+          {
+            "name": "customer_read_back",
+            "success": true,
+            "detail": "Read Customer document in 22ms",
+            "timestamp": 1798529393223
+          },
+          {
+            "name": "customer_projection_verification",
+            "success": false,
+            "detail": "Call ID present in projectedCallIds",
+            "timestamp": 1798529393223
+          }
+        ]
+      },
+      "readBackDurationMs": 43
+    },
+    {
+      "testName": "V5: no customer projection on failure",
+      "provider": "gemini",
+      "model": "gemini-3.6-flash",
+      "callId": "CALL_VERIFY_5_1798529393292_12",
+      "status": "passed",
+      "errorCode": null,
+      "durationMs": 45,
+      "fallbackOccurred": false,
+      "persistenceVerified": true,
+      "customerProjectionVerified": true,
+      "verificationDetails": {
+        "callDocumentFound": true,
+        "callDocumentFields": {
+          "summary": "Analysis failed.",
+          "interestStatus": null,
+          "interestScore": null,
+          "callOutcome": null,
+          "followUpRequired": false,
+          "followUpDate": null,
+          "callbackReason": null,
+          "nextAction": null,
+          "summaryStatus": "failed",
+          "customerProjectionApplied": false
+        },
+        "customerDocumentFound": true,
+        "customerDocumentFields": {
+          "latestCallId": null,
+          "interestStatus": null,
+          "interestScore": null,
+          "followUpRequired": false,
+          "doNotCall": false,
+          "projectedCallIds": []
+        },
+        "fieldMismatches": [],
+        "missingFields": [],
+        "stages": [
+          {
+            "name": "call_read_back",
+            "success": true,
+            "detail": "Read Call document in 22ms",
+            "timestamp": 1798529393365
+          },
+          {
+            "name": "call_field_verification",
+            "success": true,
+            "detail": "Checked 10 fields",
+            "timestamp": 1798529393365
+          },
+          {
+            "name": "customer_read_back",
+            "success": true,
+            "detail": "Read Customer document in 23ms",
+            "timestamp": 1798529393388
+          },
+          {
+            "name": "customer_projection_verification",
+            "success": true,
+            "detail": "Call ID correctly absent from projectedCallIds",
+            "timestamp": 1798529393388
+          }
+        ]
+      },
+      "readBackDurationMs": 45
+    }
+  ]
+}

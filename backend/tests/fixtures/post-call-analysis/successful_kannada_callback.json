@@ -1,0 +1,32 @@
+{
+  "callId": "CALL_test_kannada_callback_001",
+  "customerId": "CUS_test_kannada_001",
+  "phoneNumber": "+919999999991",
+  "direction": "outbound",
+  "source": "single",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "status": "success",
+  "analysis": {
+    "customerName": "Ramesh",
+    "summary": "Customer inquired about Tejo EV electric scooter range and pricing. Expressed interest in test ride but asked to be called back later in the week. Discussed battery capacity and charging time.",
+    "language": "Kannada-English",
+    "interestStatus": "interested",
+    "callOutcome": "callback_requested",
+    "followUpRequired": true,
+    "callbackDate": "2026-12-30",
+    "callbackTime": "15:00",
+    "callbackReason": "Customer requested callback to discuss test ride scheduling",
+    "nextAction": "Schedule callback for 2026-12-30 at 15:00 IST to arrange test ride",
+    "interestScore": 85
+  },
+  "conversation": [
+    { "type": "user", "text": "Namaskara, Tejo EV range eshtu?", "turnId": 1 },
+    { "type": "assistant", "text": "Tejo EV range is 120 kilometers on a single charge.", "turnId": 2 },
+    { "type": "user", "text": "Price eshtu? Test ride madabahude?", "turnId": 3 },
+    { "type": "assistant", "text": "Price starts at 95,000 rupees. Yes, test rides are available at our showroom.", "turnId": 4 },
+    { "type": "user", "text": "Nanna nimma nanna numberge shukravara kale kiri. Callback maadthiri.", "turnId": 5 }
+  ],
+  "conversationRate": 75,
+  "conversationSummary": "Customer Ramesh inquired about Tejo EV range and pricing, expressed interest in test ride, requested callback on Friday evening."
+}
